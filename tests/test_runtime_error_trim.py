@@ -82,5 +82,91 @@ class TrimServerErrorTests(unittest.TestCase):
         self.assertEqual(rt._trim_server_error(body), "502")
 
 
+class RequestBytesRetryTests(unittest.IsolatedAsyncioTestCase):
+    """4xx 正文透传 + 瞬时 4xx 重试；4xx 不应触发接口熔断。"""
+
+    class _Content:
+        def __init__(self, body: bytes) -> None:
+            self.body = body
+
+        async def read(self, n: int) -> bytes:
+            return self.body
+
+        async def iter_chunked(self, n: int):
+            yield self.body
+
+    class _RequestInfo:
+        def __init__(self, url: str) -> None:
+            self.url = url
+            self.real_url = url
+
+    class _Response:
+        def __init__(self, status: int, body: bytes) -> None:
+            self.status = status
+            self.headers = {}
+            self.request_info = RequestBytesRetryTests._RequestInfo(
+                "https://api.example.test/x"
+            )
+            self.history = ()
+            self.content = RequestBytesRetryTests._Content(body)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class _Session:
+        def __init__(self, response, calls) -> None:
+            self.response = response
+            self.calls = calls
+
+        def request(self, method, url, **kwargs):
+            self.calls[0] += 1
+            return self.response
+
+    async def _invoke(self, status: int, body: bytes):
+        runtime = rt.RuntimeManager()
+        client = rt.SafeHttpClient(runtime, lambda: None)
+        calls = [0]
+        session = self._Session(self._Response(status, body), calls)
+
+        async def fake_get_session(timeout_sec, user_agent):
+            return session
+
+        client.get_session = fake_get_session  # type: ignore[assignment]
+        with self.assertRaises(rt.aiohttp.ClientResponseError) as ctx:
+            await client.request_bytes(
+                "GET",
+                "https://api.example.test/x",
+                timeout_sec=1,
+                user_agent="ua",
+                max_response_bytes=4096,
+                retries=2,
+                backoff_sec=0,
+                circuit_threshold=2,
+                circuit_recovery_sec=60,
+            )
+        return calls[0], ctx.exception, runtime
+
+    async def test_403_retried_and_reason_exposed(self):
+        calls, err, runtime = await self._invoke(403, '{"error":"API Key无效"}'.encode())
+        self.assertEqual(calls, 3)
+        self.assertIn("API Key无效", str(err))
+        state = runtime.circuits["https://api.example.test/x"]
+        self.assertEqual(state.failures, 0)
+        self.assertEqual(state.opened_until, 0.0)
+
+    async def test_400_not_retried(self):
+        calls, err, _ = await self._invoke(400, b'{"error":"bad param"}')
+        self.assertEqual(calls, 1)
+        self.assertIn("bad param", str(err))
+
+    async def test_500_retried_and_counted(self):
+        calls, _, runtime = await self._invoke(500, b'{"error":"boom"}')
+        self.assertEqual(calls, 3)
+        self.assertEqual(len(runtime.circuits), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,9 @@ class _Filter:
     def event_message_type(self, *args, **kwargs):
         return lambda func: func
 
+    def on_decorating_result(self, *args, **kwargs):
+        return lambda func: func
+
 
 class _Component:
     def __init__(self, *args, **kwargs):
@@ -35,6 +38,14 @@ class _Component:
         return cls(url)
 
 
+class _At(_Component):
+    """独立类：避免与 Plain 共用 _Component 导致 isinstance 判定混淆。"""
+
+    def __init__(self, qq=None, **kwargs):
+        super().__init__(qq, **kwargs)
+        self.qq = qq
+
+
 def _load_main():
     names = (
         "astrbot", "astrbot.api", "astrbot.api.event",
@@ -52,6 +63,7 @@ def _load_main():
     modules["astrbot.api.event"].AstrMessageEvent = object
     for name in ("Image", "Node", "Nodes", "Plain", "Record", "Video", "File"):
         setattr(modules["astrbot.api.message_components"], name, _Component)
+    modules["astrbot.api.message_components"].At = _At
     modules["astrbot.api.star"].Context = object
     modules["astrbot.api.star"].Star = type(
         "Star", (), {"__init__": lambda self, context: setattr(self, "context", context)}
@@ -383,10 +395,11 @@ class SanitizeAndHeaderTests(unittest.IsolatedAsyncioTestCase):
         plugin._request_json = AsyncMock(
             return_value={"code": 200, "data": {"title": "t"}}
         )
-        j, data = await plugin._fetch_short_video("https://v.douyin.com/abc/")
+        j, data, cfg_used = await plugin._fetch_short_video("https://v.douyin.com/abc/")
         call_headers = plugin._request_json.call_args.kwargs["headers"]
         self.assertEqual(call_headers["Authorization"], "Bearer sv")
         self.assertEqual(call_headers["Referer"], "https://g")
+        self.assertNotIn("_xhs_override", cfg_used)
 
 
 class DictConfigPreservationPatchTests(unittest.TestCase):
@@ -573,8 +586,11 @@ class _WechatEvent(_Event):
 
 class WechatPlatformTests(unittest.IsolatedAsyncioTestCase):
     def test_is_wechat_platform(self):
-        self.assertTrue(bk.BKToolsPlugin._is_wechat_platform(_WechatEvent()))
-        self.assertFalse(bk.BKToolsPlugin._is_wechat_platform(_Event()))
+        plugin = bk.BKToolsPlugin(object(), {})
+        self.assertTrue(plugin._is_wechat_platform(_WechatEvent()))
+        self.assertFalse(plugin._is_wechat_platform(_Event()))
+        # 能力档案也应为 wechat，两套判断保持一致
+        self.assertEqual(plugin._adapter_caps(_WechatEvent())["profile"], "wechat")
 
     async def test_packed_wechat_sends_plain_components(self):
         """微信平台打包降级：节点内容逐条作为普通消息发送，不产生合并转发。"""
@@ -593,8 +609,10 @@ class WechatPlatformTests(unittest.IsolatedAsyncioTestCase):
         # 微信 platform markdown=False，文本内容与旧版完全一致。
         self.assertEqual(len(event.sent), 3)
         self.assertEqual([r[0] for r in event.sent], ["plain", "plain", "plain"])
+        # 输出尾部带不可见产物指纹（防两个机器人互踩），比较时先剥掉
         self.assertEqual(
-            [r[1] for r in event.sent], ["标题", "视频：https://x", "第二条"]
+            [r[1].replace(bk._FP_TOKEN, "") for r in event.sent],
+            ["标题", "视频：https://x", "第二条"],
         )
 
     async def test_packed_non_wechat_keeps_forward(self):

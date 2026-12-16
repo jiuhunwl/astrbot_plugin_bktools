@@ -246,13 +246,14 @@ class SafeHttpClient:
         self.runtime.assert_circuit_closed(url)
         attempts = max(1, retries + 1)
         last_error: Optional[BaseException] = None
-        last_retryable = False
+        last_circuit_failure = False
         for attempt in range(attempts):
             try:
                 session = await self.get_session(timeout_sec, user_agent)
                 async with session.request(method, url, **kwargs) as response:
-                    if response.status >= 500:
-                        # 尽力读取上游错误正文并提取 msg，透传真实原因
+                    if response.status >= 400:
+                        # 4xx/5xx 都读取上游正文：网关会在 error/message 里给出
+                        # 「API Key无效」这类可执行原因，不能只报状态码。
                         upstream = ""
                         try:
                             body = await response.content.read(64 * 1024)
@@ -260,11 +261,12 @@ class SafeHttpClient:
                         except Exception:
                             pass
                         detail = f" (upstream: {upstream})" if upstream else ""
+                        kind = "server" if response.status >= 500 else "client"
                         raise aiohttp.ClientResponseError(
                             response.request_info,
                             response.history,
                             status=response.status,
-                            message=f"upstream server error{detail}",
+                            message=f"upstream {kind} error{detail}",
                             headers=response.headers,
                         )
                     response.raise_for_status()
@@ -282,8 +284,15 @@ class SafeHttpClient:
                 raise
             except (aiohttp.ClientConnectionError, aiohttp.ServerTimeoutError, asyncio.TimeoutError, aiohttp.ClientResponseError) as ex:
                 last_error = ex
-                retryable = not isinstance(ex, aiohttp.ClientResponseError) or ex.status >= 500
-                last_retryable = retryable
+                if isinstance(ex, aiohttp.ClientResponseError):
+                    status = int(getattr(ex, "status", 0) or 0)
+                    # 4xx 只重试可能瞬时的几类；400/404 等重试无意义。
+                    retryable = status in (401, 403, 408, 425, 429) or status >= 500
+                    # 仅 5xx 计入熔断，避免一次无效 Key 把整个接口熔断。
+                    last_circuit_failure = status >= 500
+                else:
+                    retryable = True
+                    last_circuit_failure = True
                 if not retryable or attempt + 1 >= attempts:
                     break
                 if backoff_sec > 0:
@@ -291,7 +300,7 @@ class SafeHttpClient:
             except Exception:
                 raise
         assert last_error is not None
-        if last_retryable:
+        if last_circuit_failure:
             self.runtime.record_failure(
                 url, last_error, circuit_threshold, circuit_recovery_sec
             )

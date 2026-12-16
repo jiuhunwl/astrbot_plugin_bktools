@@ -5,3 +5,4 @@ RELEASE_NOTES_v*.md
 __pycache__/
 *.pyc
 .workbuddy/
+.cache/

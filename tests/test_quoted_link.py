@@ -86,6 +86,13 @@ class ExtractCandidateTests(unittest.TestCase):
     def test_extract_urls_keeps_backward_compatible_shape(self):
         self.assertEqual(bk._extract_urls("a https://x.com/1。 b"), ["https://x.com/1"])
 
+    def test_backtick_wrapped_link_is_clean(self):
+        """代码块/反引号包住的链接不能把尾部的 ` 带进接口和去重键。"""
+        self.assertEqual(
+            bk._extract_urls("`https://v.douyin.com/abc/`"),
+            ["https://v.douyin.com/abc/"],
+        )
+
 
 class SelectParseUrlTests(unittest.TestCase):
     def test_quoted_full_text_wins_over_truncated_message_str(self):
@@ -156,6 +163,35 @@ class QuotedMessageTextTests(unittest.TestCase):
         ev = _Event("", None)
         del ev.message_obj
         self.assertEqual(bk._quoted_message_texts(ev), [])
+
+    def test_self_quoted_message_ignored(self):
+        """引用的是机器人自己的消息：不再解析自家卡片里的链接。"""
+
+        class _SelfEvent(_Event):
+            def get_self_id(self):
+                return "10086"
+
+        ev = _SelfEvent("", [ReplySeg(SHARE_TEXT)])
+        self.assertEqual(bk._quoted_message_texts(ev), [])
+
+    def test_fingerprinted_quote_ignored(self):
+        """sender_id 对不上时，靠插件指纹认出自家产物并跳过。"""
+        ev = _Event("", [ReplySeg(SHARE_TEXT + bk._FP_TOKEN)])
+        self.assertEqual(bk._quoted_message_texts(ev), [])
+
+    def test_other_sender_quote_kept(self):
+        class _SelfEvent(_Event):
+            def get_self_id(self):
+                return "999"
+
+        ev = _SelfEvent("", [ReplySeg(SHARE_TEXT)])
+        self.assertEqual(bk._quoted_message_texts(ev), [SHARE_TEXT])
+
+    def test_nested_quote_text_ignored(self):
+        """引用里再套引用：只取最外层文本，不递归解析内层链接。"""
+        inner = ReplySeg("https://inner.example.com/x")
+        ev = _Event("", [ReplySeg("正文", chain=[inner, PlainSeg("附加")])])
+        self.assertEqual(bk._quoted_message_texts(ev), ["正文", "附加"])
 
 
 if __name__ == "__main__":

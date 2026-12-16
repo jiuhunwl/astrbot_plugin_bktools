@@ -353,6 +353,90 @@
           "step": 5
         },
         "hint": "同一链接在此时间内只处理一次。"
+      },
+      "dedup_shared_store": {
+        "description": "跨进程共享去重（防两个机器人互踩）",
+        "type": "bool",
+        "default": true,
+        "condition": {
+          "dedup_enable": true
+        },
+        "hint": "把「链接 → 已解析时间」落到插件目录 .cache/link_dedup.json，同一台机器上的多个 AstrBot 实例共用一份。关闭后只剩进程内去重，群里挂两个机器人会互相触发。"
+      },
+      "dedup_shared_window_sec": {
+        "description": "共享去重窗口（秒）",
+        "type": "int",
+        "default": 90,
+        "condition": {
+          "dedup_enable": true
+        },
+        "slider": {
+          "min": 30,
+          "max": 900,
+          "step": 10
+        },
+        "hint": "跨实例判定「同一链接」的时间跨度。一次解析常要 20~40 秒，太短会漏挡。"
+      },
+      "dedup_store_path": {
+        "description": "共享去重文件位置（可选）",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "dedup_enable": true
+        },
+        "hint": "留空则用系统临时目录，同一台机器上的多个实例自动共用。两个机器人部署在不同机器时，把两边都填成同一个共享目录路径即可跨机去重。"
+      },
+      "dedup_loop_guard_max": {
+        "description": "回环熔断次数",
+        "type": "int",
+        "default": 3,
+        "condition": {
+          "dedup_enable": true
+        },
+        "slider": {
+          "min": 0,
+          "max": 20,
+          "step": 1
+        },
+        "hint": "同一链接在熔断窗口内被触发超过该次数就拒绝解析，用来终止两个机器人互相刷屏的死循环。0 表示关闭熔断。"
+      },
+      "dedup_loop_guard_window_sec": {
+        "description": "回环熔断窗口（秒）",
+        "type": "int",
+        "default": 600,
+        "condition": {
+          "dedup_enable": true
+        },
+        "slider": {
+          "min": 60,
+          "max": 3600,
+          "step": 60
+        },
+        "hint": "统计触发次数的时间跨度。窗口越短，被误杀的正常重复分享越少。"
+      },
+      "dedup_fingerprint": {
+        "description": "输出消息带产物指纹（跨机器防回环）",
+        "type": "bool",
+        "default": true,
+        "condition": {
+          "dedup_enable": true
+        },
+        "hint": "在每条输出末尾追加不可见零宽标记，对端机器人收到后能认出这是同类插件的产物而跳过解析。不改变显示效果。"
+      },
+      "ignore_bot_senders": {
+        "description": "忽略机器人账号发出的消息",
+        "type": "bool",
+        "default": true,
+        "hint": "发送者是机器人（自己或同群另一个机器人）时不做自动解析，这是防互踩的第一道闸。"
+      },
+      "bot_sender_ids": {
+        "description": "其他机器人账号 ID（可选，逗号分隔）",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "ignore_bot_senders": true
+        },
+        "hint": "框架取不到对端机器人账号时手动登记，例如 1234567890,987654321。QQ 官方机器人填 openid。"
       }
     }
   },
@@ -475,7 +559,7 @@
         "condition": {
           "advanced_settings": true
         },
-        "hint": "JSON 对象，键为平台适配器名（get_platform_name() 的返回值，大小写不敏感），值支持 forward（是否支持合并转发）、file（是否支持文件发送）、markdown（是否支持 Markdown 富文本消息）、text_chunk_chars（普通文本分片长度）。示例：{\"my_adapter\":{\"forward\":false,\"file\":true,\"markdown\":true,\"text_chunk_chars\":1200}}。留空使用内置适配表（已覆盖 aiocqhttp/NapCat、QQ 官方机器人 qq_official、微信系、telegram、discord、lark、dingtalk；未知平台默认支持合并转发与文件）。"
+        "hint": "JSON 对象，键为平台适配器名（get_platform_name() 返回值，大小写不敏感；用 * 作为所有平台的兜底），值支持：forward（合并转发）、file（文件发送）、markdown（Markdown 富文本）、card（播放器卡片）、inline_image（正文内嵌图片）、voice（语音组件）、text_chunk_chars（文本分片长度）。示例：{\"my_adapter\":{\"forward\":false,\"card\":true,\"inline_image\":true}}，或 {\"*\":{\"forward\":false}} 让所有平台都逐条发送。留空使用内置自适应表（已覆盖 aiocqhttp/NapCat/Lagrange、QQ 官方机器人、微信系、企业微信、telegram、discord、slack、lark/飞书、钉钉、KOOK、Satori、MQTT；未知平台默认合并转发）。发送 /bk适配器 可查看当前识别结果。"
       },
       "official_markdown": {
         "description": "官方机器人 Markdown 排版",
@@ -488,6 +572,169 @@
         "type": "bool",
         "default": true,
         "hint": "卡片底部附带跳转按钮（inline keyboard）：播放视频/播放原声/歌词等，单击直接跳转。需要官方机器人在 QQ 开放平台申请键盘（keyboard）权限；未授权时首次发送会失败并自动降级为无按钮卡片，之后 10 分钟内不再重试。默认开启。"
+      },
+      "official_avatar_in_card": {
+        "description": "官方机器人卡片显示作者头像",
+        "type": "bool",
+        "default": true,
+        "hint": "把作者头像放进图集/实况卡片（64x64 小图，位于作者名上方）。短视频/MV 的 App 分享卡版式不再显示块级头像（QQ 原生 Markdown 不支持行内图文混排，块级大图会破坏版式）；关闭后卡片不再显示头像，也不会再单独发一条头像图片。默认开启。"
+      },
+      "official_card_only": {
+        "description": "官方机器人只发卡片（不发视频/音频本体）",
+        "type": "bool",
+        "default": true,
+        "hint": "开启后，官方机器人（qq_official）在发出播放器卡片后不再单独发送视频/音频/语音本体，卡片里的「▶ 播放视频」「▶ 播放音乐」「🎵 播放原声」链接单击即可跳转播放，群里只留一条卡片消息。短视频与音乐解析都生效。关闭则恢复「卡片 + 文件」多条消息。仅对走 Markdown 卡片的平台生效；其他平台（微信、NapCat 等）照旧发送文件。默认开启。"
+      },
+      "official_merge_output": {
+        "description": "官方机器人合并输出（一次解析一条消息）",
+        "type": "bool",
+        "default": true,
+        "hint": "把多个文本节点、图集续页、视频/音频本体收敛成一张卡片，防止官方机器人刷屏。「正在解析」提示不受这个开关影响，由 official_opening 单独控制。只在支持 Markdown 卡片的平台生效；关闭后恢复原有的多条消息行为。"
+      },
+      "official_opening": {
+        "description": "官方机器人也发「正在解析」提示",
+        "type": "bool",
+        "default": true,
+        "condition": {
+          "opening_enable": true
+        },
+        "hint": "开启后，QQ 官方机器人解析链接时先发一条「BkTools：正在解析，请稍候…」，再发卡片 —— 长链接要等几秒，没有这条提示群里看起来像没反应。默认开启；确实只想留一张卡片时再关掉（关掉后群里从点击到出卡片之间没有任何反馈）。"
+      },
+      "official_merge_max_chars": {
+        "description": "合并卡片的正文上限（字符）",
+        "type": "int",
+        "default": 4000,
+        "condition": {
+          "official_merge_output": true
+        },
+        "slider": {
+          "min": 500,
+          "max": 12000,
+          "step": 500
+        },
+        "hint": "多个文本节点合并后的字符上限，超出时在换行或句号处折叠，避免平台拒收整条消息。"
+      },
+      "official_gallery_in_card": {
+        "description": "官方机器人图集/实况图片内嵌进卡片",
+        "type": "bool",
+        "default": true,
+        "hint": "图集与实况作品把图片全部内嵌进同一条卡片消息（默认「网格版式」：元数据 + 8 列小方图，一屏看完整本图集），实况还会附带「🎞 播放实况」跳转链接/按钮；群里只留一条卡片，而不是每张图各发一条。关闭后恢复逐张单独发图。仅对走 Markdown 卡片的平台生效。默认开启。"
+      },
+      "official_gallery_max_images": {
+        "description": "卡片内最多内嵌图片数（0 = 不限）",
+        "type": "int",
+        "default": 0,
+        "condition": {
+          "official_gallery_in_card": true
+        },
+        "slider": {
+          "min": 0,
+          "max": 60,
+          "step": 1
+        },
+        "hint": "0 = 不限，按卡片正文的字节预算尽量多塞（平台 markdown 正文上限 4096 字节）。超出预算的图片不再单独发送，由卡片里的「🔗 原始链接」承接完整列表。填 1-60 则按该数量截断。"
+      },
+      "official_gallery_bytes": {
+        "description": "卡片正文字节预算",
+        "type": "int",
+        "default": 6400,
+        "condition": {
+          "official_gallery_in_card": true
+        },
+        "slider": {
+          "min": 600,
+          "max": 8000,
+          "step": 100
+        },
+        "hint": "QQ markdown 单条正文的字节预算。默认 6400：一条 17 图 + 7 实况的作品（图片 URL 瘦身后约 200 字节/张、实况视频约 320 字节/条）连同元数据约 6.2KB，图全放 + 每个实况都带播放入口刚好装得下。若平台按更小的上限拒收，插件会自动按 0.5 → 0.25 → 0.12 收紧重发（只砍图、不动版式），不会发不出去。想更保守可降到 3900。"
+      },
+      "official_image_url_slim": {
+        "description": "图片 URL 瘦身（去掉统计参数）",
+        "type": "bool",
+        "default": true,
+        "condition": {
+          "official_gallery_in_card": true
+        },
+        "hint": "抖音图集签名 URL 平均 320 字节，其中 from/s/se/sc/biz_tag/l 全是统计参数，删掉后 CDN 仍正常返回图片，单张降到约 200 字节 —— 同样字节预算能多放六成图片，是「一张卡片装完整本图集」的关键。只对已知图床（douyinpic/byteimg/xhscdn 等）生效，其余原样保留；lk3s / x-expires / x-signature 一律不动。默认开启。"
+      },
+      "official_gallery_live_links": {
+        "description": "网格卡片保留几条实况播放入口",
+        "type": "int",
+        "default": 0,
+        "condition": {
+          "official_gallery_grid": true,
+          "official_gallery_in_card": true
+        },
+        "slider": {
+          "min": 0,
+          "max": 10,
+          "step": 1
+        },
+        "hint": "网格卡片列出几条「🎞 播放实况」入口：0 = 全部列出（默认，每个实况都能点开），填 N 则最多列 N 条，其余标注「另 N 组实况见原始链接」。一条实况视频直链瘦身后约 320 字节，相当于 1.5 张图的预算；链接总量最多占卡片的 55%，超了自动少列几条。"
+      },
+      "official_gallery_grid": {
+        "description": "图集卡片用网格版式（单卡）",
+        "type": "bool",
+        "default": true,
+        "condition": {
+          "official_gallery_in_card": true
+        },
+        "hint": "开启后图集/实况卡片改成「元数据 + N 列小图」的网格版式：图片**保持原始宽高比**，宽度统一用「网格图片宽度」设置，高度按真实比例算（竖图更高、横图更矮），不再被压成正方形。整条作品只留一张卡片。关闭则回到旧版「首图大图 + 两列缩略图」。仅对走 Markdown 卡片的平台生效。默认开启。"
+      },
+      "official_gallery_grid_cols": {
+        "description": "网格列数",
+        "type": "int",
+        "default": 6,
+        "condition": {
+          "official_gallery_grid": true,
+          "official_gallery_in_card": true
+        },
+        "slider": {
+          "min": 3,
+          "max": 10,
+          "step": 1
+        },
+        "hint": "每行铺几张图。列数 × 图片宽度要能塞进卡片宽度（手机端约 320dp），默认 6 列。填 0 也可关闭网格。"
+      },
+      "official_gallery_grid_thumb": {
+        "description": "网格图片宽度（高度按比例自适应）",
+        "type": "int",
+        "default": 56,
+        "condition": {
+          "official_gallery_grid": true,
+          "official_gallery_in_card": true
+        },
+        "slider": {
+          "min": 24,
+          "max": 120,
+          "step": 4
+        },
+        "hint": "每张缩略图的**宽度**（px），高度按图片真实宽高比自动计算：3:4 竖图约 1.33 倍高、16:9 横图约 0.56 倍高，极端比例钳制在 0.4~2.5 倍之间。默认 56；6 列建议 48-64，8 列建议 36-48。改大后每行能放的图变少，图片会自动折行。"
+      },
+      "official_gallery_lead_image": {
+        "description": "网格版式保留首图大图",
+        "type": "bool",
+        "default": false,
+        "condition": {
+          "official_gallery_grid": true,
+          "official_gallery_in_card": true
+        },
+        "hint": "网格版式默认不画首图大图（参考卡片就是纯网格），把那一行的高度换成好几张小图。开启后第一张仍然放大显示，其余进网格。"
+      },
+      "official_gallery_single_card": {
+        "description": "图集只发一张卡片（不补续页）",
+        "type": "bool",
+        "default": true,
+        "condition": {
+          "official_gallery_in_card": true
+        },
+        "hint": "开启后一条作品只发一条卡片消息：卡片按字节预算尽量多塞图，装不下的不再补发「续卡」，正文标一行「卡片内 N 张 / 共 M 张｜其余见原始链接」。这是官方机器人不再刷出好几张卡片的关键开关。关闭则恢复「主卡 + 续页」，续页数量见 batch_output.official_gallery_cards。默认开启。"
+      },
+      "official_strip_at": {
+        "description": "官方机器人消息去掉 @ 占位标签",
+        "type": "bool",
+        "default": true,
+        "hint": "AstrBot 的 QQ 官方适配器会把 At 组件拼成 `<qqbot-at-user id=\"...\" />` 写进正文，但带图片的消息走 msg_type=7、纯文本默认走 Markdown（msg_type=2），QQ 都不解析这个标签，于是用户会看到一串原始 XML（例如发送 /helps 时）。开启后，本插件会在消息发出前把这些无法渲染的 At 组件剥掉；仅对 qq_official 平台生效，且仅在「含图片/视频/语音/文件」或「走 Markdown」时处理，真正能生效的纯文本 @ 会保留。默认开启。"
       },
       "max_images_per_work": {
         "description": "每个作品最多展示图片数",
@@ -556,9 +803,9 @@
     }
   },
   "short_video": {
-    "description": "🎬 短视频解析接口",
+    "description": "🌐 总解析接口（兜底）",
     "type": "object",
-    "hint": "普通使用只需确认接口地址；字段路径仅在接口返回结构不同或自行部署接口时调整。",
+    "hint": "未命中平台专属接口的链接走这里。平台接口失败时是否降级到本接口由「允许平台接口降级」控制，默认关闭。普通使用只需确认接口地址。",
     "items": {
       "endpoint": {
         "description": "短视频解析接口地址",
@@ -591,6 +838,12 @@
         "type": "bool",
         "default": false,
         "hint": "仅当自定义接口的参数名或 JSON 结构与默认值不一致时开启。"
+      },
+      "aggregate_fallback": {
+        "description": "允许平台接口失败后降级到本接口",
+        "type": "bool",
+        "default": false,
+        "hint": "默认关闭：链接已命中平台专属接口时，失败只报该接口的错误，不再请求本接口。聚合接口通常只支持部分平台，开启后容易把专属接口的真实错误盖成「解析参数与该平台不匹配」。"
       },
       "url_param_name": {
         "description": "作品链接参数名",
@@ -831,6 +1084,455 @@
       }
     }
   },
+  "parse_endpoints": {
+    "description": "🧩 平台专属解析接口（可选，按平台/优先级路由）",
+    "type": "template_list",
+    "hint": "每条接口选择一个平台并填写地址。链接进来先按平台匹配：优先级数字越小越先尝试；同一平台开启「唯一接管」时只保留优先级最高的一条；平台接口失败默认只报该接口错误，不再降级到总解析接口。字段映射留空沿用总解析接口。",
+    "templates": {
+      "platform_endpoint": {
+        "name": "添加平台接口",
+        "hint": "选择平台 → 填接口地址 → 设优先级。平台专属接口失败默认不再降级到总解析接口（short_video.aggregate_fallback 控制），避免聚合接口不支持该平台、把真实错误盖成「解析参数与该平台不匹配」。",
+        "display_item": "name",
+        "hide_hint_in_list": true,
+        "items": {
+          "name": {
+            "description": "接口名称",
+            "type": "string",
+            "obvious_hint": true,
+            "default": "平台接口",
+            "hint": "仅用于列表展示与日志定位，例如「抖音-A接口」。"
+          },
+          "enable": {
+            "description": "启用该接口",
+            "type": "bool",
+            "default": true,
+            "hint": "关闭后该条不参与路由。"
+          },
+          "platform": {
+            "description": "对应平台",
+            "type": "string",
+            "options": [
+              "any",
+              "douyin",
+              "kuaishou",
+              "xiaohongshu",
+              "bilibili",
+              "weibo",
+              "jimeng",
+              "kling",
+              "jianying",
+              "qianwen",
+              "doubao",
+              "wechat_channel"
+            ],
+            "labels": [
+              "全部平台",
+              "抖音",
+              "快手",
+              "小红书",
+              "B站",
+              "微博",
+              "即梦",
+              "可灵",
+              "剪映",
+              "千问",
+              "豆包",
+              "微信视频号"
+            ],
+            "default": "any",
+            "hint": "选择该接口负责的平台；「全部平台」会在所有链接上参与路由。"
+          },
+          "endpoint": {
+            "description": "接口地址",
+            "type": "string",
+            "obvious_hint": true,
+            "default": "",
+            "hint": "支持 GET/POST，插件会自动拼接链接参数。"
+          },
+          "priority": {
+            "description": "优先级（数字越小越先）",
+            "type": "int",
+            "default": 10,
+            "hint": "同一链接命中多条时按此排序；建议平台专属 10 起，全平台兜底 90 起。"
+          },
+          "unique": {
+            "description": "唯一接管该平台",
+            "type": "bool",
+            "default": false,
+            "hint": "开启后该平台只保留优先级最高的一条接口（独占）；关闭则同平台多条按优先级依次尝试。"
+          },
+          "fallback_to_global": {
+            "description": "失败降级",
+            "type": "bool",
+            "default": true,
+            "hint": "本条失败后是否继续尝试下一条。注意：最后一步「降级到总解析接口」还受 short_video.aggregate_fallback 控制（默认关闭）；关闭时平台接口失败只报自己的错误。"
+          },
+          "request_method": {
+            "description": "请求方式",
+            "type": "string",
+            "options": [
+              "",
+              "GET",
+              "POST"
+            ],
+            "labels": [
+              "继承总接口",
+              "GET",
+              "POST"
+            ],
+            "default": "",
+            "hint": "留空沿用总解析接口；POST 时以表单发送「作品链接参数名=链接」。"
+          },
+          "url_param_name": {
+            "description": "作品链接参数名",
+            "type": "string",
+            "default": "",
+            "hint": "留空沿用总解析接口（默认 url）。"
+          },
+          "headers": {
+            "description": "自定义请求头",
+            "type": "dict",
+            "default": {},
+            "hint": "叠加在总接口与全局 http.headers 之上，适合单独挂 Authorization。"
+          },
+          "override_json": {
+            "description": "字段映射覆盖（JSON，可选）",
+            "type": "string",
+            "default": "",
+            "hint": "仅当该接口返回结构与总接口不同才填，例如 {\"path_title\":\"data.title\",\"path_images_list\":\"data.images\"}；留空全部沿用总接口。"
+          }
+        }
+      }
+    }
+  },
+  "xhs_parse": {
+    "description": "📕 小红书专属解析接口（旧版兼容，可选）",
+    "type": "object",
+    "hint": "兼容旧配置：未在「🧩 平台专属解析接口」里配置小红书条目时，本节的非空字段会作为优先级最高的小红书接口生效；显式配置后以新列表为准。",
+    "items": {
+      "enable": {
+        "description": "启用小红书专属解析接口",
+        "type": "bool",
+        "default": false,
+        "hint": "开启并填写接口地址后，小红书（xiaohongshu.com / xhslink.com）链接优先走本接口；其余平台仍走「🎬 短视频解析接口」。",
+        "obvious_hint": true
+      },
+      "endpoint": {
+        "description": "小红书解析接口地址",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true
+        },
+        "hint": "填写完整地址，不要在末尾手动拼接 ?url=；留空等于未配置，自动回落通用接口。"
+      },
+      "headers": {
+        "description": "小红书接口自定义请求头",
+        "type": "dict",
+        "default": {},
+        "condition": {
+          "enable": true
+        },
+        "hint": "逐条添加键值对，例如 Authorization 对应 Bearer xxx。同名项覆盖 http.headers 与短视频接口请求头。"
+      },
+      "request_method": {
+        "description": "请求方式",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true
+        },
+        "hint": "留空沿用通用接口的方式；需要单独指定时填 GET 或 POST。"
+      },
+      "url_param_name": {
+        "description": "作品链接参数名",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true
+        },
+        "hint": "留空沿用通用接口（默认 url）。"
+      },
+      "fallback_to_common": {
+        "description": "专属接口失败时回落通用接口",
+        "type": "bool",
+        "default": true,
+        "condition": {
+          "enable": true
+        },
+        "hint": "开启后，专属接口网络异常或返回失败时自动用「🎬 短视频解析接口」重试一次，字段映射一并切回通用配置。"
+      },
+      "advanced_settings": {
+        "description": "显示高级字段映射",
+        "type": "bool",
+        "default": false,
+        "condition": {
+          "enable": true
+        },
+        "hint": "仅当小红书接口的 JSON 结构与通用接口不一致时开启；留空的字段沿用通用配置。"
+      },
+      "path_code": {
+        "description": "业务状态码路径",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "留空沿用通用配置（默认 code）"
+      },
+      "success_codes": {
+        "description": "成功状态码",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "多个状态码用英文逗号分隔，例如 200,0；留空沿用通用配置。"
+      },
+      "path_msg": {
+        "description": "提示信息路径",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "留空沿用通用配置（默认 msg）"
+      },
+      "path_data_root": {
+        "description": "作品数据根路径",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "标题、作者、封面等字段默认从此对象内读取。"
+      },
+      "path_title": {
+        "description": "标题字段路径",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "留空沿用通用配置（默认 title）"
+      },
+      "path_desc": {
+        "description": "文案字段路径",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "留空沿用通用配置（默认 desc）"
+      },
+      "path_type": {
+        "description": "资源类型字段路径",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "期望值为 video、image 或 live。"
+      },
+      "path_author_name": {
+        "description": "作者昵称字段路径",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "留空沿用通用配置（默认 author.name）"
+      },
+      "path_author_avatar": {
+        "description": "作者头像字段路径",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "留空沿用通用配置（默认 author.avatar）"
+      },
+      "path_cover": {
+        "description": "作品封面字段路径",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "留空沿用通用配置（默认 cover）"
+      },
+      "path_video_url": {
+        "description": "主视频直链字段路径",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "留空沿用通用配置（默认 url）"
+      },
+      "path_video_backup_list": {
+        "description": "备用视频列表字段路径",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "留空沿用通用配置（默认 video_backup）"
+      },
+      "path_images_list": {
+        "description": "图集列表字段路径",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "留空沿用通用配置（默认 images）"
+      },
+      "path_live_photo_list": {
+        "description": "实况列表字段路径",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "留空沿用通用配置（默认 live_photo）"
+      },
+      "path_live_photo_video": {
+        "description": "实况项内视频字段路径",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "留空沿用通用配置（默认 video）"
+      },
+      "path_live_photo_image": {
+        "description": "实况项内封面图字段路径",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "留空沿用通用配置（默认 image）"
+      },
+      "path_music_title": {
+        "description": "背景音乐标题字段路径",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "留空沿用通用配置（默认 music.title）"
+      },
+      "path_music_author": {
+        "description": "背景音乐作者字段路径",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "留空沿用通用配置（默认 music.author）"
+      },
+      "path_music_url": {
+        "description": "背景音乐直链字段路径",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "留空沿用通用配置（默认 music.url）"
+      },
+      "path_duration": {
+        "description": "视频时长字段路径（秒）",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "留空沿用通用配置（默认 duration）"
+      },
+      "path_size": {
+        "description": "视频大小字段路径（字节）",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "留空沿用通用配置（默认 size）"
+      },
+      "path_size_label": {
+        "description": "视频大小标签字段路径",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "留空沿用通用配置（默认 size_label）"
+      },
+      "path_quality": {
+        "description": "视频画质字段路径",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "留空沿用通用配置（默认 quality）"
+      },
+      "path_create_time": {
+        "description": "发布时间戳字段路径（秒/毫秒）",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "留空沿用通用配置（默认 create_time）"
+      },
+      "path_publish_time": {
+        "description": "发布时间文本字段路径",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "留空沿用通用配置（默认 publish_time）"
+      },
+      "path_tags": {
+        "description": "作品标签字段路径",
+        "type": "string",
+        "default": "",
+        "condition": {
+          "enable": true,
+          "advanced_settings": true
+        },
+        "hint": "留空沿用通用配置（默认 extra.tags）"
+      }
+    }
+  },
   "video_threshold": {
     "description": "📦 视频发送策略",
     "type": "object",
@@ -877,7 +1579,31 @@
         "description": "超出数量时直接发送 JSON",
         "type": "bool",
         "default": false,
-        "hint": "短 JSON 作为单条文本发送；长 JSON 作为一条合并转发中的文本分片发送，不会拆分为单个作品或图片，也不依赖本地临时文件。"
+        "hint": "短 JSON 作为单条文本发送；长 JSON 作为一条合并转发中的文本分片发送，不会拆分为单个作品或图片，也不依赖本地临时文件。官方机器人（QQ 官方接口 + 原生 Markdown）默认改为单卡片输出，见下方「官方机器人改用卡片」。"
+      },
+      "official_card_mode": {
+        "description": "官方机器人改用卡片（不输出完整 JSON）",
+        "type": "bool",
+        "default": true,
+        "condition": {
+          "direct_json_enabled": true
+        },
+        "hint": "图集/实况数量超过阈值时，QQ 官方机器人不再发送完整响应 JSON，而是发一张内嵌图片的卡片：网格小图铺满（版式见 message.official_gallery_grid*），一张卡片就是一条消息，超出卡片的图片不逐张发送，完整作品通过卡片里的「🔗 原始链接」回看。几百张图的作品也不会刷屏。仅对走 Markdown 卡片的平台生效（qq_official），NapCat、微信等平台仍按原来的 JSON 文件/打包消息发送。"
+      },
+      "official_gallery_cards": {
+        "description": "单卡装不下时最多补发几页续卡",
+        "type": "int",
+        "default": 3,
+        "condition": {
+          "direct_json_enabled": true,
+          "official_card_mode": true
+        },
+        "slider": {
+          "min": 0,
+          "max": 10,
+          "step": 1
+        },
+        "hint": "只有把 message.official_gallery_single_card 关掉（允许一条作品发多张卡片）时这一项才生效。QQ 单条 markdown 正文上限 4096 字节，一张卡片大约塞得进 10-20 张签名图，更多就必须补页。这里控制装不下的部分再用几页「续卡」补发（续页只有图片 + 原始链接，不重复元数据）。N = 主卡 + N 页续卡（默认 3，即最多 4 条消息）；0 = 不限制（内部封顶 20 页，防止几百张的作品刷出几十条消息）。每页都单独计入消息条数。"
       },
       "image_count_threshold": {
         "description": "图集数量阈值",
@@ -904,6 +1630,20 @@
           "max": 100,
           "step": 1
         }
+      },
+      "file_transport": {
+        "description": "JSON 文件的传输方式",
+        "type": "string",
+        "options": [
+          "auto",
+          "base64",
+          "path"
+        ],
+        "default": "auto",
+        "condition": {
+          "direct_json_enabled": true
+        },
+        "hint": "auto：优先用 OneBot 文件接口的 base64 传输（AstrBot 与 NapCat/Lagrange 不同容器时也能发），超上限才回退本地路径。base64：强制 base64。path：强制本地路径，仅在 AstrBot 与协议端同容器或挂载了共享卷时使用。⚠️ 分容器部署时选 path 会因协议端读不到 /tmp 文件而自动降级成打包消息，这正是「选了 file 却收到合并转发」的原因。"
       }
     }
   },
@@ -1186,7 +1926,8 @@
       "qishui_endpoint": {
         "description": "汽水音乐解析接口",
         "type": "string",
-        "default": "https://api.bugpk.com/api/qsmusic"
+        "default": "https://api.bugpk.com/api/qsmusic",
+        "hint": "MV 分享链（share/ugc_video）不依赖此接口：接口失败或留空时插件会自己走抖音作品详情出 1080p 播放直链。"
       },
       "kuwo_endpoint": {
         "description": "酷我音乐解析接口",
@@ -1633,6 +2374,17 @@
         "type": "int",
         "default": 2097152,
         "hint": "超过该大小时停止发送，避免生成过大的合并消息。"
+      },
+      "file_base64_max_mb": {
+        "description": "文件 base64 传输上限（MB）",
+        "type": "int",
+        "default": 8,
+        "slider": {
+          "min": 1,
+          "max": 32,
+          "step": 1
+        },
+        "hint": "AstrBot 与协议端分容器部署时，JSON 文件通过 OneBot 文件接口以 base64 传输。超过该上限会回退本地路径（分容器下必然失败）。注意 json_output_max_bytes 默认只有 2MB，通常无需调大。"
       },
       "json_forward_max_nodes": {
         "description": "长 JSON 最大分片节点数",
