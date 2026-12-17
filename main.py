@@ -251,7 +251,7 @@ except ImportError:
     )
 
 
-PLUGIN_VERSION = "1.7.47"
+PLUGIN_VERSION = "1.7.48"
 
 
 def _cfg(root: Any, *keys: str, default: Any = None) -> Any:

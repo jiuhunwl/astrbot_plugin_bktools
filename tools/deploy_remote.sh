@@ -2,7 +2,7 @@
 # 把本地打包好的 astrbot_plugin_bktools.zip 更新到远端 Docker 里的 AstrBot。
 #
 # 用法：
-#   SSH_KEY=~/.ssh/hnr_177.pem HOST=177.201.228.58 PORT=36060 USER_ID=root \
+#   SSH_KEY=~/.ssh/hnr_177.pem HOST=177.201.229.97 PORT=38061 USER_ID=root \
 #     ./tools/deploy_remote.sh [容器名]
 #
 # 不传容器名时自动按镜像/名称匹配 astrbot；匹配到多个会列出并退出。
@@ -10,8 +10,8 @@
 set -euo pipefail
 
 KEY="${SSH_KEY:-$HOME/.ssh/hnr_177.pem}"
-HOST="${HOST:?需要 HOST}"
-PORT="${PORT:-22}"
+HOST="${HOST:-177.201.229.97}"
+PORT="${PORT:-38061}"
 USER_ID="${USER_ID:-root}"
 CONTAINER="${1:-}"
 PLUGIN="astrbot_plugin_bktools"
