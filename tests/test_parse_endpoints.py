@@ -99,6 +99,8 @@ class LinkPlatformTests(unittest.TestCase):
             ("https://www.rednote.com/discovery/item/6b0acd09", "xiaohongshu"),
             (BILI_LINK, "bilibili"),
             ("https://b23.tv/AbCdEf", "bilibili"),
+            ("https://bili2233.cn/QZxzXGq", "bilibili"),
+            ("https://bili.im/AbCdEf", "bilibili"),
             ("https://weibo.com/tv/show/1034:abc", "weibo"),
             ("https://jimeng.jianying.com/video/123", "jimeng"),
             ("https://app.klingai.com/video/123", "kling"),
@@ -111,9 +113,71 @@ class LinkPlatformTests(unittest.TestCase):
         for url, expected in cases:
             self.assertEqual(bk._link_platform(url), expected, url)
 
+    def test_bilibili_short_links_are_supported(self):
+        """b23.tv / bili2233.cn / bili.im 都要能自动识别并展开。"""
+        for url in (
+            "https://b23.tv/AbCdEf",
+            "https://bili2233.cn/QZxzXGq",
+            "https://bili.im/AbCdEf",
+        ):
+            self.assertTrue(bk._video_auto_match(url), url)
+            self.assertTrue(bk._supported_share_url(url), url)
+            self.assertTrue(bk._needs_short_link_resolve(url), url)
+
     def test_unknown_platform(self):
         self.assertEqual(bk._link_platform("https://example.com/a"), "")
         self.assertEqual(bk._link_platform(""), "")
+
+
+class BilibiliShortLinkNormalizeTests(unittest.IsolatedAsyncioTestCase):
+    """B站新短链必须先在本地展开成 /video/BV... 再请求接口。"""
+
+    def _plugin(self, resolver):
+        plugin = bk.BKToolsPlugin.__new__(bk.BKToolsPlugin)
+        plugin._resolve_url_redirect = resolver
+        return plugin
+
+    async def test_bili2233_expands_before_api(self):
+        calls = []
+
+        async def fake_resolve(url, timeout_sec=6):
+            calls.append(url)
+            return "https://www.bilibili.com/video/BV1Aqsz6mEX6?p=1"
+
+        normalized = await self._plugin(fake_resolve)._normalize_share_link(
+            "https://bili2233.cn/QZxzXGq"
+        )
+        self.assertEqual(
+            normalized, "https://www.bilibili.com/video/BV1Aqsz6mEX6?p=1"
+        )
+        self.assertEqual(calls, ["https://bili2233.cn/QZxzXGq"])
+
+    async def test_bili_im_expands_before_api(self):
+        async def fake_resolve(url, timeout_sec=6):
+            return "https://www.bilibili.com/video/BV1xx411c7mD"
+
+        normalized = await self._plugin(fake_resolve)._normalize_share_link(
+            "https://bili.im/AbCdEf"
+        )
+        self.assertIn("/video/BV1xx411c7mD", normalized)
+
+    async def test_long_link_is_not_expanded(self):
+        async def fake_resolve(url, timeout_sec=6):
+            raise AssertionError("长链不应触发短链展开")
+
+        normalized = await self._plugin(fake_resolve)._normalize_share_link(
+            "https://www.bilibili.com/video/BV1xx411c7mD"
+        )
+        self.assertEqual(normalized, "https://www.bilibili.com/video/BV1xx411c7mD")
+
+    async def test_expand_failure_keeps_original(self):
+        async def fake_resolve(url, timeout_sec=6):
+            raise RuntimeError("network down")
+
+        normalized = await self._plugin(fake_resolve)._normalize_share_link(
+            "https://bili2233.cn/QZxzXGq"
+        )
+        self.assertEqual(normalized, "https://bili2233.cn/QZxzXGq")
 
 
 class XhsCanonicalTests(unittest.TestCase):

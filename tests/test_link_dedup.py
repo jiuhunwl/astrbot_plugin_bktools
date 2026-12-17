@@ -69,6 +69,18 @@ class TestLinkKeys(unittest.TestCase):
             "qishui:7400000000000000000",
         )
 
+    def test_work_id_bilibili(self):
+        self.assertEqual(
+            bk._work_id_key("https://www.bilibili.com/video/BV1xx411c7mD"),
+            "bilibili:bv1xx411c7md",
+        )
+        self.assertEqual(
+            bk._work_id_key("https://www.bilibili.com/video/av170001"),
+            "bilibili:av170001",
+        )
+        # 短链本身没有 BV/av，展开后才由长链补上作品 ID
+        self.assertEqual(bk._work_id_key("https://bili2233.cn/QZxzXGq"), "")
+
     def test_work_id_respects_host(self):
         # 同形参数在不相干域名上不应被当成作品 ID
         self.assertEqual(bk._work_id_key("https://example.com/video/7300000000000000000"), "")

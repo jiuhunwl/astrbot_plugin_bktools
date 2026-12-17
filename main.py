@@ -251,7 +251,7 @@ except ImportError:
     )
 
 
-PLUGIN_VERSION = "1.7.46"
+PLUGIN_VERSION = "1.7.47"
 
 
 def _cfg(root: Any, *keys: str, default: Any = None) -> Any:
@@ -799,21 +799,34 @@ def _button_url_set(button_rows: List[Any]) -> set:
 
 
 def _strip_button_covered_links(card_md: str, covered: set) -> str:
-    """删掉只由「已被按钮覆盖的链接」组成的行，避免同屏上下两排入口。
+    """删掉已被键盘按钮覆盖的正文链接，避免同屏上下两排入口。
 
-    只删整行链接：图片行（`![`）和带其他文字的行保持原样；行里只要有一个
-    链接没被按钮覆盖（比如超过 5 个按钮或 URL 超 1024 字节被跳过），整行
-    保留，保证按钮装不下时正文兜底不会丢入口。
+    规则：
+    - 图片行（`![`）与带说明文字的行保持原样，不整行删；
+    - 纯链接行里，被按钮覆盖的链接直接去掉；全被覆盖则整行删除，
+      只剩一部分（按钮装不下 / URL 超 1024 字节 / 按钮未启用）时保留
+      未被覆盖的那些链接，作为正文兜底入口；
+    - 按钮 URL 来自未瘦身的原始直链，而正文实况/视频链接可能是
+      `_slim_image_url` 去掉统计参数后的地址，两边先统一成瘦身形态再比较，
+      否则会被误判成「未覆盖」而让整行重复链接留在卡片上。
     """
     if not covered:
         return str(card_md or "")
+    covered_norm: set = set()
+    for raw_url in covered:
+        url = str(raw_url or "").strip()
+        if not url:
+            continue
+        covered_norm.add(url)
+        covered_norm.add(_slim_image_url(url))
+
+    def _is_covered(url: str) -> bool:
+        return url in covered_norm or _slim_image_url(url) in covered_norm
+
     out: List[str] = []
     for line in str(card_md or "").splitlines():
         links = _MD_LINK_RE.findall(line)
         if not links or "![" in line:
-            out.append(line)
-            continue
-        if any(url not in covered for _label, url in links):
             out.append(line)
             continue
         remainder = _MD_LINK_RE.sub("", line)
@@ -821,6 +834,14 @@ def _strip_button_covered_links(card_md: str, covered: set) -> str:
             remainder = remainder.replace(token, "")
         if remainder.strip():
             out.append(line)  # 链接前后还有文字（说明/标题），不能整行删
+            continue
+        kept = [
+            m.group(0)
+            for m in _MD_LINK_RE.finditer(line)
+            if not _is_covered(m.group(2))
+        ]
+        if kept:
+            out.append(" ".join(kept))
     text = "\n".join(out)
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
@@ -2968,7 +2989,7 @@ _WORK_ID_SIGNATURES: Tuple[Tuple[str, Tuple[str, ...], Tuple["re.Pattern[str]", 
     ),
     (
         "bilibili",
-        ("bilibili.com", "b23.tv"),
+        ("bilibili.com", "b23.tv", "bili2233.cn", "bili.im"),
         (
             re.compile(r"(BV[0-9A-Za-z]{10})"),
             re.compile(r"/video/(av\d+)", re.IGNORECASE),
@@ -4029,7 +4050,8 @@ _XHS_NOTE_HOSTS = ("xiaohongshu.com", "rednote.com")
 # 视频自动解析域名集合（O(1) 查询）
 _VIDEO_DOMAINS = frozenset((
     "douyin.com", "iesdouyin.com", "kuaishou.com",
-    "bilibili.com", "b23.tv", "weibo.com", "weibo.cn",
+    "bilibili.com", "b23.tv", "bili2233.cn", "bili.im",
+    "weibo.com", "weibo.cn",
     "jimengai.com", "klingai.com", "jianying.com", "qianwen.com",
     "doubao.com", "weixin.qq.com",
 )) | _XHS_DOMAINS
@@ -4177,8 +4199,8 @@ def _supported_share_url(url: str) -> bool:
 # 直接交给接口即可，没必要再多发一次 HEAD/GET。
 _SHORT_LINK_HOSTS = (
     "v.douyin.com", "v.iesdouyin.com", "xhslink.com", "xhslink.cn",
-    "xhs.cn", "xhsurl.cn", "b23.tv", "v.kuaishou.com",
-    "163cn.tv", "c.y.qq.com",
+    "xhs.cn", "xhsurl.cn", "b23.tv", "bili2233.cn", "bili.im",
+    "v.kuaishou.com", "163cn.tv", "c.y.qq.com",
 )
 
 
@@ -4199,7 +4221,7 @@ _PARSE_PLATFORM_HOSTS: Dict[str, Tuple[str, ...]] = {
     "douyin": ("douyin.com", "iesdouyin.com"),
     "kuaishou": ("kuaishou.com", "gifshow.com", "chenzhongtech.com"),
     "xiaohongshu": tuple(_XHS_DOMAINS),
-    "bilibili": ("bilibili.com", "b23.tv"),
+    "bilibili": ("bilibili.com", "b23.tv", "bili2233.cn", "bili.im"),
     "weibo": ("weibo.com", "weibo.cn"),
     "jimeng": ("jimengai.com",),
     "kling": ("klingai.com",),
@@ -7820,30 +7842,43 @@ class BKToolsPlugin(Star):
         return "\n".join(lines) if lines else "（无文本信息）"
 
     async def _normalize_share_link(self, link: str) -> str:
-        """请求接口前把小红书短链换成真实笔记地址，并规范为 xiaohongshu.com。
+        """请求接口前展开受支持的短链，并规范小红书域名。
 
-        自动解析把原始短链直接传进来（去重与锁按原始链接计算），而
-        xhslink.cn / xhslink.com 会跳到登录页，接口拿登录页地址会当作
-        “作品不存在”。展开失败时保留原链接，交给接口自己处理。
+        小红书短链会跳到登录页，必须还原成笔记地址；B站 b23.tv / bili2233.cn /
+        bili.im 短链则展开成 ``/video/BV...`` 长链，接口识别更稳定，去重键也能和
+        用户随后发送的长链对上。展开失败时保留原链接，交给接口自己处理。
         """
         original = (link or "").strip()
         u = _xhs_canonical_note_url(original)
         if u != original:
             logger.info("小红书笔记域名已规范为 xiaohongshu.com: %s", u)
-        if not u or not _is_xhs_url(u) or _is_xhs_note_url(u):
+        if not u:
             return u
-        try:
-            resolved = await self._resolve_url_redirect(u)
-        except Exception as ex:
-            logger.debug("小红书短链展开失败，按原链接请求: %s（%s）", u, ex)
+
+        if _is_xhs_url(u) and not _is_xhs_note_url(u):
+            try:
+                resolved = await self._resolve_url_redirect(u)
+            except Exception as ex:
+                logger.debug("小红书短链展开失败，按原链接请求: %s（%s）", u, ex)
+                return u
+            # 幂等：_resolve_url_redirect 已还原过登录页，这里兜住其它展开实现
+            resolved = _xhs_unwrap_share_url(resolved)
+            resolved = _xhs_canonical_note_url(resolved)
+            if _is_xhs_note_url(resolved):
+                if resolved != u:
+                    logger.info("小红书短链已还原为笔记地址: %s -> %s", u, resolved)
+                return resolved
             return u
-        # 幂等：_resolve_url_redirect 已还原过登录页，这里兜住其它展开实现
-        resolved = _xhs_unwrap_share_url(resolved)
-        resolved = _xhs_canonical_note_url(resolved)
-        if _is_xhs_note_url(resolved):
-            if resolved != u:
-                logger.info("小红书短链已还原为笔记地址: %s -> %s", u, resolved)
-            return resolved
+
+        if _link_platform(u) == "bilibili" and _needs_short_link_resolve(u):
+            try:
+                resolved = await self._resolve_url_redirect(u)
+            except Exception as ex:
+                logger.debug("B站短链展开失败，按原链接请求: %s（%s）", u, ex)
+                return u
+            if resolved and resolved != u and _link_platform(resolved) == "bilibili":
+                logger.info("B站短链已展开: %s -> %s", u, resolved)
+                return resolved
         return u
 
     @_tracked_parse

@@ -1319,6 +1319,26 @@ class StripCoveredLinksTests(unittest.TestCase):
         out = bk._strip_button_covered_links(md, {"https://x.com/o"})
         self.assertEqual(out, md)
 
+    def test_slimmed_body_link_matches_raw_button_url(self):
+        """正文实况链接被瘦身、按钮用原始直链时必须仍判定为已覆盖。"""
+        raw = (
+            "https://v3-chameleon.usergrowth.com.cn/video/tos/cn/a.mp4"
+            "?a=1767&rc=abc&btag=e00088000&dy_q=1767&l=2026&ref=search"
+        )
+        slim = bk._slim_image_url(raw)
+        self.assertNotEqual(raw, slim)
+        md = f"[🎞 播放实况 1]({slim}) [🎞 播放实况 2]({raw})"
+        self.assertEqual(bk._strip_button_covered_links(md, {raw}), "")
+
+    def test_partial_covered_line_keeps_only_uncovered_links(self):
+        """按钮装不下时：已覆盖的链接删掉，只留没被覆盖的兜底链接。"""
+        md = (
+            "[🎞 播放实况 1](https://x.com/1.mp4) "
+            "[🎞 播放实况 2](https://x.com/2.mp4)"
+        )
+        out = bk._strip_button_covered_links(md, {"https://x.com/1.mp4"})
+        self.assertEqual(out, "[🎞 播放实况 2](https://x.com/2.mp4)")
+
 
 class ButtonDedupSendTests(unittest.IsolatedAsyncioTestCase):
     """卡片+按钮路径：正文不再带按钮已覆盖的链接，失败时原卡兜底。"""
@@ -2516,6 +2536,41 @@ class GalleryReplyFlowTests(unittest.IsolatedAsyncioTestCase):
             ["实况", "实况2", "实况3", "实况4", "实况5", "实况6", "实况7"],
         )
         self.assertEqual([len(r.buttons) for r in rows], [3, 3, 2])
+        # 按钮已覆盖全部实况 → 正文不再重复显示「🎞 播放实况 N」链接行
+        card = result.content[0].text
+        self.assertNotIn("[🎞 播放实况", card)
+
+    async def test_live_links_kept_in_body_when_buttons_insufficient(self):
+        """26 个实况超过 25 个按钮上限：正文只保留按钮装不下的实况链接。"""
+        pairs = [
+            {"image": f"https://x.com/l{i}.jpg", "video": f"https://x.com/l{i}.mp4"}
+            for i in range(1, 27)
+        ]
+        data = sample_data(
+            type="live",
+            url=None,
+            images=[],
+            live_photo=pairs,
+            music={},
+            cover=pairs[0]["image"],
+        )
+        plugin = self._plugin()
+        p1, p2, p3, p4, p5 = self._patches()
+        with p1, p2, p3, p4, p5, \
+                patch.object(bk, "_BUTTONS_READY", True), \
+                patch.object(bk, "Button", _StubButton), \
+                patch.object(bk, "ActionRow", _StubActionRow):
+            event = await self._reply(plugin, data)
+        self.assertEqual(len(event.sent), 1)
+        result = event.sent[0]
+        rows = [c for c in (result.content or []) if isinstance(c, _StubActionRow)]
+        self.assertEqual(sum(len(r.buttons) for r in rows), 25)
+        card = result.content[0].text
+        # 已覆盖的 1..24 在正文里删除，只保留按钮装不下的 25、26
+        self.assertNotIn("[🎞 播放实况 1]", card)
+        self.assertNotIn("[🎞 播放实况 24]", card)
+        self.assertIn("[🎞 播放实况 25](https://x.com/l25.mp4)", card)
+        self.assertIn("[🎞 播放实况 26](https://x.com/l26.mp4)", card)
 
 
 class _AutoEvent(_Event):
