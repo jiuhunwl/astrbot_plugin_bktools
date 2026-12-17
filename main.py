@@ -251,7 +251,7 @@ except ImportError:
     )
 
 
-PLUGIN_VERSION = "1.7.48"
+PLUGIN_VERSION = "1.7.49"
 
 
 def _cfg(root: Any, *keys: str, default: Any = None) -> Any:
@@ -599,9 +599,9 @@ _QQ_KEYBOARD_MAX_BUTTONS = _QQ_KEYBOARD_MAX_ROWS * _QQ_KEYBOARD_MAX_BUTTONS_PER_
 # 按钮少时仍按每行 3 个排（5 个一行太窄，文案会被截成省略号）；按钮多到
 # 3 个一行超过 5 行放不下时，自动放宽为 4 个/行、5 个/行，把 25 个槽位用满。
 _QQ_KEYBOARD_PREFERRED_BUTTONS_PER_ROW = 3
-# 摘要文本里输出的实况直链行上限：键盘 25 个按钮，预留 1 个给「原始链接」，
-# 其余 24 个全部让给实况 —— 多实况作品每个实况都能单独点按钮播放。
-_MAX_LIVE_LINKS = _QQ_KEYBOARD_MAX_BUTTONS - 1
+# 含实况的作品：第 1 行固定留给作品主按钮（原链接 / 原声），剩下 4 行 ×
+# 每行最多 5 个 = 20 个按钮给实况；超过 20 个实况的链接由正文兜底显示。
+_MAX_LIVE_LINKS = (_QQ_KEYBOARD_MAX_ROWS - 1) * _QQ_KEYBOARD_MAX_BUTTONS_PER_ROW
 
 # ── 图集 / 实况：单卡片内嵌图片版式 ────────────────────────────────────────
 # QQ 原生 Markdown 没有「九宫格」语法，只能把图片按块级排列：
@@ -776,6 +776,93 @@ def _keyboard_button_label(label: str) -> str:
     # 未知字段：去掉 emoji、空格等装饰字符再压短
     cleaned = re.sub(r"[^\w\u4e00-\u9fff]+", "", text) or "链接"
     return cleaned[:_QQ_KEYBOARD_LABEL_MAX]
+
+
+# 实况按钮（剧集型按钮）的文案：实况 / 实况2 … 实况20
+_LIVE_BUTTON_LABEL_RE = re.compile(r"^实况\d*$")
+# 作品主按钮：固定排在第一行（有原声时两个并排，没有原声时原链接单独一行）
+_QQ_KEYBOARD_PRIMARY_LABELS = ("原链接", "原声")
+
+
+def _balanced_row_chunks(
+    items: List[Any], max_per_row: int, max_rows: int
+) -> List[List[Any]]:
+    """按「行数最少、每行尽量平均」切分按钮。
+
+    每行不超过 max_per_row，总行数不超过 max_rows；放不下的尾部按钮不进入
+    keyboard（调用方的正文兜底逻辑会把它们作为普通链接显示）。
+    """
+    if not items or max_per_row <= 0 or max_rows <= 0:
+        return []
+    picked = list(items)[: max_per_row * max_rows]
+    count = len(picked)
+    row_count = (count + max_per_row - 1) // max_per_row
+    base, extra = divmod(count, row_count)
+    out: List[List[Any]] = []
+    idx = 0
+    for i in range(row_count):
+        size = base + (1 if i < extra else 0)
+        out.append(picked[idx : idx + size])
+        idx += size
+    return out
+
+
+def _layout_keyboard_rows(labeled_items: List[Tuple[str, Any]]) -> List[List[Any]]:
+    """把带文案标签的按钮排成 keyboard 行（遵守 QQ 5 行 × 每行 5 个上限）。
+
+    - 没有实况按钮：沿用旧规则（≤15 个 3 个/行；16~20 个 4 个/行；21~25 个
+      5 个/行），保持视频/音乐/MV 卡片既有版式；
+    - 有实况按钮：第一行固定放作品主按钮「原链接 / 原声」——两个都有就并排，
+      缺原声时原链接单独一行占满；其它作品按钮（视频/音乐/歌词/画质等）紧随
+      其后；实况按钮从下一行开始按每行最多 5 个均衡排（6 个 → 3+3，7 个 →
+      4+3，9 个 → 5+4，20 个 → 4 行 ×5），每行都尽量排满且文案显示正常。
+    """
+    items = [(str(label or ""), button) for label, button in labeled_items]
+    if not items:
+        return []
+    lives = [b for label, b in items if _LIVE_BUTTON_LABEL_RE.match(label)]
+    if not lives:
+        buttons = [b for _label, b in items[:_QQ_KEYBOARD_MAX_BUTTONS]]
+        count = len(buttons)
+        per_row = max(
+            _QQ_KEYBOARD_PREFERRED_BUTTONS_PER_ROW,
+            (count + _QQ_KEYBOARD_MAX_ROWS - 1) // _QQ_KEYBOARD_MAX_ROWS,
+        )
+        per_row = min(per_row, _QQ_KEYBOARD_MAX_BUTTONS_PER_ROW)
+        return [buttons[i : i + per_row] for i in range(0, count, per_row)]
+
+    rows: List[List[Any]] = []
+    primary: List[Any] = []
+    used: set = set()
+    for want in _QQ_KEYBOARD_PRIMARY_LABELS:
+        for label, button in items:
+            if label == want and id(button) not in used:
+                primary.append(button)
+                used.add(id(button))
+                break
+    if primary:
+        rows.append(primary)  # 第一行：原链接 + 原声（有哪个放哪个）
+
+    others = [
+        button
+        for label, button in items
+        if not _LIVE_BUTTON_LABEL_RE.match(label) and id(button) not in used
+    ]
+    if others:
+        # 其它作品主按钮放在实况前面，但至少给实况留 1 行
+        reserve = 1 if lives else 0
+        available = max(0, _QQ_KEYBOARD_MAX_ROWS - len(rows) - reserve)
+        rows.extend(
+            _balanced_row_chunks(
+                others, _QQ_KEYBOARD_PREFERRED_BUTTONS_PER_ROW, available
+            )
+        )
+
+    remaining_rows = max(0, _QQ_KEYBOARD_MAX_ROWS - len(rows))
+    rows.extend(
+        _balanced_row_chunks(lives, _QQ_KEYBOARD_MAX_BUTTONS_PER_ROW, remaining_rows)
+    )
+    return rows
 
 
 # 卡片正文里的 Markdown 链接（`![` 开头的图片语法不匹配）
@@ -6910,11 +6997,17 @@ class BKToolsPlugin(Star):
           等行作为附加跳转按钮（每个按钮 = 一个 URL action）；
         - 按钮文案走 _keyboard_button_label：2~3 个汉字、不带 emoji，
           避免客户端把 label 截成「播放…」、以及跳转按钮的链接图标重复；
-        - 每行 3~5 个按钮：官方文档允许单行 5 个，但排满后单个按钮过窄，
-          文案会被省略号截断，按钮少时仍按 3 个一行；按钮多到超过 15 个时
-          逐级放宽到 4 个/行、5 个/行，以塞进官方允许的 5 行上限；
-        - 按钮总数上限 25 个（5 行 × 每行 5 个，官方文档硬上限），每个按钮的
-          URL（action data）不得超过 1024 字节，超长或非法链接直接跳过；
+        - 按钮分两类排版（_layout_keyboard_rows）：
+          · 作品主按钮「原链接 / 原声」固定在第一行——两个都有就并排，缺原声时
+            原链接单独一行；
+          · 实况按钮（实况 / 实况2 …）从下一行起按每行最多 5 个均衡排
+            （6 个 → 3+3，9 个 → 5+4），每行都排满且文案显示正常；
+          · 没有实况按钮时沿用旧规则（≤15 个 3 个/行，16~20 个 4 个/行，
+            21~25 个 5 个/行）；
+        - 总行数 ≤5、每行 ≤5 个（官方文档硬上限），每个按钮的 URL
+          （action data）不得超过 1024 字节，超长或非法链接直接跳过；
+        - 放不进 keyboard 的链接会保留在正文里（_strip_button_covered_links 只
+          删按钮已覆盖的链接），入口不会丢；
         - AstrBot 版本过旧无按钮组件时返回空列表（自动停用按钮）。
         """
         if not _BUTTONS_READY or ActionRow is None or Button is None:
@@ -6936,44 +7029,33 @@ class BKToolsPlugin(Star):
                 continue
             seen.add(url)
             pairs.append((label[:10], url))
-        buttons: List[Any] = []
+        labeled: List[Tuple[str, Any]] = []
         stamp = int(time.time() * 1000) % 1000000000
         for offset, (label, url) in enumerate(pairs):
-            # 按官方键盘上限截断（25 个）；超长 URL 被跳过，所以按已建按钮数判断
-            if len(buttons) >= _QQ_KEYBOARD_MAX_BUTTONS:
-                break
             if len(url.encode("utf-8")) > 1024:
                 continue
             label = _keyboard_button_label(label)
             try:
-                buttons.append(
-                    Button(
-                        id=f"bktools_link_{stamp}_{offset}",
-                        label=label,
-                        action=Button.UrlAction(url=url),
-                        # 官方文档稳定可用的只有 0（灰色线框）/ 1（蓝色线框）；
-                        # qqofficial 适配器把 SUCCESS 映射为 1，PRIMARY 是 3
-                        # （白底红字），和卡片风格不搭。
-                        style=Button.Style.SUCCESS,
-                    )
+                button = Button(
+                    id=f"bktools_link_{stamp}_{offset}",
+                    label=label,
+                    action=Button.UrlAction(url=url),
+                    # 官方文档稳定可用的只有 0（灰色线框）/ 1（蓝色线框）；
+                    # qqofficial 适配器把 SUCCESS 映射为 1，PRIMARY 是 3
+                    # （白底红字），和卡片风格不搭。
+                    style=Button.Style.SUCCESS,
                 )
             except Exception as ex:
                 logger.debug("构造按钮 %s 失败: %s", label, ex)
-        if not buttons:
+                continue
+            labeled.append((label, button))
+        if not labeled:
             return []
-        # 每行宽度自适应：n<=15 时 3 个/行（≤5 行），16~20 用 4 个/行，
-        # 21~25 用 5 个/行，保证行数不超过官方上限 5 行、单行不超过 5 个。
-        count = len(buttons)
-        per_row = max(
-            _QQ_KEYBOARD_PREFERRED_BUTTONS_PER_ROW,
-            (count + _QQ_KEYBOARD_MAX_ROWS - 1) // _QQ_KEYBOARD_MAX_ROWS,
-        )
-        per_row = min(per_row, _QQ_KEYBOARD_MAX_BUTTONS_PER_ROW)
         try:
-            return [
-                ActionRow(buttons=buttons[i : i + per_row])
-                for i in range(0, count, per_row)
-            ]
+            rows = _layout_keyboard_rows(labeled)
+            if not rows:
+                return []
+            return [ActionRow(buttons=row) for row in rows]
         except Exception as ex:
             logger.debug("构造按钮行失败: %s", ex)
             return []

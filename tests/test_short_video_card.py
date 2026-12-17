@@ -1278,7 +1278,62 @@ class OfficialButtonRowsTests(unittest.TestCase):
             labels[1:],
             ["实况", "实况2", "实况3", "实况4", "实况5", "实况6", "实况7"],
         )
-        self.assertEqual([len(r.buttons) for r in rows], [3, 3, 2])
+        # 第一行只有原链接（无原声）；实况 7 个按 4+3 均衡排
+        self.assertEqual([len(r.buttons) for r in rows], [1, 4, 3])
+        self.assertEqual([b.label for b in rows[0].buttons], ["原链接"])
+
+    def test_live_layout_primary_row_then_live_rows(self):
+        """截图版式：第一行原链接 + 原声，下面实况按每行 3~5 个均衡排。"""
+        plugin = self._plugin()
+        lines = ["标题：实况作品", "实况：共 9 个"]
+        for i in range(9):
+            label = "实况链接" if i == 0 else f"实况链接{i + 1}"
+            lines.append(f"{label}：https://x.com/l{i + 1}.mp4")
+        lines.append("原声链接：https://cdn.example/music.mp3")
+        rows = self._rows(plugin, "\n".join(lines), "https://v.douyin.com/abc")
+        labels = [[b.label for b in r.buttons] for r in rows]
+        self.assertEqual(labels[0], ["原链接", "原声"])
+        self.assertEqual(
+            labels[1],
+            ["实况", "实况2", "实况3", "实况4", "实况5"],
+        )
+        self.assertEqual(labels[2], ["实况6", "实况7", "实况8", "实况9"])
+        self.assertEqual([len(r.buttons) for r in rows], [2, 5, 4])
+
+    def test_live_layout_six_live_three_plus_three(self):
+        """6 个实况 + 原链接 + 原声：第一行两个主按钮，实况 3+3。"""
+        plugin = self._plugin()
+        lines = ["实况：共 6 个"]
+        for i in range(6):
+            label = "实况链接" if i == 0 else f"实况链接{i + 1}"
+            lines.append(f"{label}：https://x.com/l{i + 1}.mp4")
+        lines.append("原声链接：https://cdn.example/music.mp3")
+        rows = self._rows(plugin, "\n".join(lines), "https://v.douyin.com/abc")
+        labels = [[b.label for b in r.buttons] for r in rows]
+        self.assertEqual(labels[0], ["原链接", "原声"])
+        self.assertEqual(labels[1], ["实况", "实况2", "实况3"])
+        self.assertEqual(labels[2], ["实况4", "实况5", "实况6"])
+
+    def test_live_layout_without_audio_keeps_original_alone(self):
+        """没有原声时第一行只放原链接一个按钮。"""
+        plugin = self._plugin()
+        lines = ["实况：共 2 个", "实况链接：https://x.com/l1.mp4",
+                 "实况链接2：https://x.com/l2.mp4"]
+        rows = self._rows(plugin, "\n".join(lines), "https://v.douyin.com/abc")
+        labels = [[b.label for b in r.buttons] for r in rows]
+        self.assertEqual(labels, [["原链接"], ["实况", "实况2"]])
+
+    def test_live_layout_caps_at_20_live_buttons(self):
+        """第一行主按钮占 1 行后，实况最多 4 行 × 5 个 = 20 个按钮。"""
+        plugin = self._plugin()
+        lines = ["实况：共 24 个"]
+        for i in range(24):
+            label = "实况链接" if i == 0 else f"实况链接{i + 1}"
+            lines.append(f"{label}：https://x.com/l{i + 1}.mp4")
+        lines.append("原声链接：https://cdn.example/music.mp3")
+        rows = self._rows(plugin, "\n".join(lines), "https://v.douyin.com/abc")
+        self.assertEqual([len(r.buttons) for r in rows], [2, 5, 5, 5, 5])
+        self.assertEqual(sum(len(r.buttons) for r in rows), 22)
 
     def test_row_width_widens_only_after_fifteen_buttons(self):
         """按钮 ≤15 仍 3 个/行；16~20 放宽到 4 个/行；21~25 用 5 个/行。"""
@@ -2200,7 +2255,7 @@ class LiveLinkLineTests(unittest.TestCase):
         self.assertNotIn("实况链接", self._text())
 
     def test_live_link_count_capped(self):
-        """多实况：直链行上限 = QQ keyboard 25 个按钮 - 1 个原始链接 = 24。"""
+        """多实况：直链行上限 = 4 行 × 5 个实况按钮（第一行留给原链接/原声）。"""
         plugin = bk.BKToolsPlugin(object(), {})
         data = sample_data(
             images=[],
@@ -2213,8 +2268,8 @@ class LiveLinkLineTests(unittest.TestCase):
         text = plugin._format_short_video_text(
             {}, data, j, include_video_line=False, include_live_line=True
         )
-        self.assertIn("实况链接24：", text)
-        self.assertNotIn("实况链接25：", text)
+        self.assertIn("实况链接20：", text)
+        self.assertNotIn("实况链接21：", text)
         # 5 个实况全部列出（旧版到第 3 个就截断，多实况只剩少数按钮）
         self.assertIn("实况链接5：", text)
 
@@ -2360,13 +2415,16 @@ class GalleryCardSendTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(len(event.sent), 1)
         result = event.sent[0]
-        labels = [b.label for b in result.content[1].buttons]
+        rows = [c for c in (result.content or []) if isinstance(c, _StubActionRow)]
+        labels = [b.label for r in rows for b in r.buttons]
+        self.assertEqual([b.label for b in rows[0].buttons], ["原链接"])
         self.assertIn("实况", labels)
         self.assertIn("实况2", labels)
-        # 两张实况封面都内嵌在卡片里
+        # 两张实况封面都内嵌在卡片里；按钮已覆盖两个实况 → 正文不重复链接
         card = result.content[0].text
         self.assertIn(urls[0], card)
         self.assertIn(urls[1], card)
+        self.assertNotIn("[🎞 播放实况", card)
 
     async def test_card_failure_still_sends_every_image(self):
         plugin = self._plugin()
@@ -2535,13 +2593,14 @@ class GalleryReplyFlowTests(unittest.IsolatedAsyncioTestCase):
             labels[1:],
             ["实况", "实况2", "实况3", "实况4", "实况5", "实况6", "实况7"],
         )
-        self.assertEqual([len(r.buttons) for r in rows], [3, 3, 2])
+        # 无原声：第一行只有原链接；实况 7 个按 4+3 均衡排
+        self.assertEqual([len(r.buttons) for r in rows], [1, 4, 3])
         # 按钮已覆盖全部实况 → 正文不再重复显示「🎞 播放实况 N」链接行
         card = result.content[0].text
         self.assertNotIn("[🎞 播放实况", card)
 
     async def test_live_links_kept_in_body_when_buttons_insufficient(self):
-        """26 个实况超过 25 个按钮上限：正文只保留按钮装不下的实况链接。"""
+        """26 个实况超过按钮上限（20）：正文只保留按钮装不下的实况链接。"""
         pairs = [
             {"image": f"https://x.com/l{i}.jpg", "video": f"https://x.com/l{i}.mp4"}
             for i in range(1, 27)
@@ -2564,12 +2623,12 @@ class GalleryReplyFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(event.sent), 1)
         result = event.sent[0]
         rows = [c for c in (result.content or []) if isinstance(c, _StubActionRow)]
-        self.assertEqual(sum(len(r.buttons) for r in rows), 25)
+        self.assertEqual(sum(len(r.buttons) for r in rows), 21)  # 原链接 + 20 个实况
         card = result.content[0].text
-        # 已覆盖的 1..24 在正文里删除，只保留按钮装不下的 25、26
+        # 已覆盖的 1..20 在正文里删除，只保留按钮装不下的 21..26
         self.assertNotIn("[🎞 播放实况 1]", card)
-        self.assertNotIn("[🎞 播放实况 24]", card)
-        self.assertIn("[🎞 播放实况 25](https://x.com/l25.mp4)", card)
+        self.assertNotIn("[🎞 播放实况 20]", card)
+        self.assertIn("[🎞 播放实况 21](https://x.com/l21.mp4)", card)
         self.assertIn("[🎞 播放实况 26](https://x.com/l26.mp4)", card)
 
 
