@@ -300,7 +300,10 @@ class XhsPrivateDeliveryTests(unittest.IsolatedAsyncioTestCase):
         plugin = _make_plugin(event, xhs_private_format="media")
         _patch_fetch(plugin)
 
-        await plugin._reply_short_video(event, XHS_LINK)
+        with unittest.mock.patch.object(
+            bk, "_download_image_file", AsyncMock(return_value=None)
+        ):
+            await plugin._reply_short_video(event, XHS_LINK)
 
         # 私聊：第一条是文案文本，随后是两条图片组件
         self.assertEqual(len(event.context.calls), 3)
@@ -330,6 +333,88 @@ class XhsPrivateDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(event.sent), 1)
         self.assertIn("私聊发送", event.sent[0][1])
         self.assertNotIn("测试小红书笔记标题", event.sent[0][1])
+
+    async def test_media_mode_downloads_images_locally_before_private_send(self):
+        """xhscdn 对适配器裸下载返回 403：应先用带 Referer 的下载结果发本地图。"""
+        import tempfile
+
+        event = _Event(group_id="123456", sender_id="20001")
+        plugin = _make_plugin(event, xhs_private_format="media")
+        _patch_fetch(plugin)
+
+        fd, tmp = tempfile.mkstemp(suffix=".jpg", prefix="bktools_img_test_")
+        with open(fd, "wb") as fh:
+            fh.write(b"FAKEJPG")
+        try:
+            with unittest.mock.patch.object(
+                bk, "_download_image_file", AsyncMock(return_value=tmp)
+            ):
+                await plugin._reply_short_video(event, XHS_LINK)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+
+        # 文案 + 2 张本地图
+        self.assertEqual(len(event.context.calls), 3)
+        for _, result in event.context.calls[1:]:
+            comp = result[1][0]
+            self.assertEqual(getattr(comp, "_bktools_media_kind", ""), "image")
+            # 本地路径已写进组件，不再是远程 URL
+            img_ref = str(comp.kwargs.get("file") or (comp.args[0] if comp.args else ""))
+            self.assertFalse(img_ref.startswith("http"))
+            self.assertEqual(img_ref, tmp)
+
+    async def test_download_image_file_uses_referer_header(self):
+        """下载函数首个请求应带 Referer，避免 xhscdn 403。"""
+        import aiohttp
+
+        class _FakeContent:
+            async def iter_chunked(self, _n):
+                yield b"\xff\xd8\xff\xe0JPEGDATA"
+
+        class _FakeResp:
+            status = 200
+            headers = {"Content-Type": "image/jpeg"}
+
+            def __init__(self):
+                self.content = _FakeContent()
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+        seen_headers = []
+
+        class _FakeSession:
+            def __init__(self, *a, **k):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            def get(self, url, headers=None, max_redirects=5):
+                seen_headers.append(dict(headers or {}))
+                return _FakeResp()
+
+        from unittest.mock import patch
+
+        with patch.object(bk.aiohttp, "ClientSession", _FakeSession), patch.object(
+            bk, "_validate_public_http_url", AsyncMock(return_value="https://sns.example.com/a.jpg")
+        ):
+            path = await bk._download_image_file("https://sns.example.com/a.jpg")
+        try:
+            self.assertTrue(path)
+            self.assertEqual(seen_headers[0].get("Referer"), "https://www.xiaohongshu.com/")
+            with open(path, "rb") as fh:
+                self.assertEqual(fh.read(), b"\xff\xd8\xff\xe0JPEGDATA")
+        finally:
+            if path and os.path.exists(path):
+                os.remove(path)
 
     async def test_media_mode_uploads_video_as_private_file_attachment(self):
         import tempfile

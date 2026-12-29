@@ -4,6 +4,19 @@
 
 格式参考 Keep a Changelog，并遵循语义化版本管理思路。
 
+## [v1.7.53] - 2026-12-29
+
+### Fixed
+
+- **小红书私聊只收到文案、没有图片**：QQ 官方适配器发送 `Image` 远程 URL 时
+  自行下载，不带 Referer，xhscdn 返回 403，导致群内图集解析私聊只收到文字。
+  媒体模式改为先由插件带浏览器 UA + `Referer: https://www.xiaohongshu.com/`
+  下载图片到临时文件，再用本地 `Image` 组件私聊发送，发送后清理临时文件；
+  下载失败才退回远程 URL 图片组件。
+- 小红书视频下载（`_download_video`）同样对 xhscdn/xiaohongshu 域名补
+  Referer 与浏览器 UA，避免视频下载 403。
+- 新增 `_download_image_file` / `_make_local_image_node`，测试增至 12 项。
+
 ## [v1.7.52] - 2026-12-29
 
 ### Fixed

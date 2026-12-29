@@ -251,7 +251,7 @@ except ImportError:
     )
 
 
-PLUGIN_VERSION = "1.7.52"
+PLUGIN_VERSION = "1.7.53"
 
 
 def _cfg(root: Any, *keys: str, default: Any = None) -> Any:
@@ -2571,6 +2571,30 @@ def _make_image_node(url: str) -> Optional[Image]:
     return node
 
 
+def _make_local_image_node(path: str) -> Optional[Image]:
+    """把本地图片路径包装成 Image 组件（避免适配器再去远程下载）。"""
+    p = str(path or "").strip()
+    if not p:
+        return None
+    node: Any = None
+    try:
+        maker = getattr(Image, "fromFileSystem", None)
+        if callable(maker):
+            node = maker(p)
+    except Exception:
+        node = None
+    if node is None:
+        try:
+            node = Image(file=p)
+        except Exception:
+            return None
+    try:
+        setattr(node, "_bktools_media_kind", "image")
+    except Exception:
+        pass
+    return node
+
+
 def _make_video_node(url: str) -> Optional[Video]:
     if not url:
         return None
@@ -3193,9 +3217,20 @@ async def _download_video(url: str, timeout_sec: int = 300, max_size_mb: int = 5
             timeout=aiohttp.ClientTimeout(total=timeout_sec),
             trace_configs=[_public_url_trace_config()],
         ) as session:
+            headers = {"User-Agent": "Mozilla/5.0"}
+            try:
+                host = (urlparse(str(safe_url)).hostname or "").lower()
+            except Exception:
+                host = ""
+            if host.endswith("xhscdn.com") or "xiaohongshu.com" in host:
+                # 小红书 CDN 要求 Referer，否则 403
+                headers = {
+                    "User-Agent": _BROWSER_UA,
+                    "Referer": "https://www.xiaohongshu.com/",
+                }
             async with session.get(
                 safe_url,
-                headers={"User-Agent": "Mozilla/5.0"},
+                headers=headers,
                 max_redirects=5,
             ) as resp:
                 if resp.status != 200:
@@ -3234,6 +3269,118 @@ async def _download_video(url: str, timeout_sec: int = 300, max_size_mb: int = 5
     except Exception as e:
         logger.warning("下载视频失败: %s", str(e))
         return None
+
+
+# 图片通用水印/防盗链头：小红书 xhscdn 对无 Referer 的下载直接回 403，
+# 适配器自带的 MediaResolver 不带 Referer，所以私聊投递前由插件自己取图。
+_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+_XHS_IMAGE_HEADERS = (
+    {
+        "User-Agent": _BROWSER_UA,
+        "Referer": "https://www.xiaohongshu.com/",
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    },
+    {"User-Agent": _BROWSER_UA},
+)
+_IMAGE_EXT_BY_CT = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/avif": ".avif",
+}
+
+
+async def _download_image_file(
+    url: str, timeout_sec: int = 20, max_size_mb: int = 20
+) -> Optional[str]:
+    """下载远程图片到临时文件并返回路径；失败返回 None。
+
+    依次尝试带 Referer/浏览器 UA 的头和仅浏览器 UA 的头，避免 xhscdn 这类
+    带防盗链的 CDN 在无 Referer 时返回 403。
+    """
+    u = str(url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return None
+    try:
+        safe_url = await _validate_public_http_url(u)
+    except Exception as ex:
+        logger.debug("图片地址校验失败: %s（%s）", u, ex)
+        return None
+    max_bytes = max(1, max_size_mb) * 1024 * 1024
+    last_status = 0
+    for headers in _XHS_IMAGE_HEADERS:
+        tmp = ""
+        try:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=timeout_sec),
+                trace_configs=[_public_url_trace_config()],
+            ) as session:
+                async with session.get(
+                    safe_url, headers=headers, max_redirects=5
+                ) as resp:
+                    last_status = resp.status
+                    if resp.status != 200:
+                        continue
+                    ct = (
+                        str(resp.headers.get("Content-Type") or "")
+                        .split(";")[0]
+                        .strip()
+                        .lower()
+                    )
+                    if ct and not ct.startswith("image/"):
+                        logger.debug("图片下载返回非图片类型 %s: %s", ct, u)
+                        continue
+                    cl = resp.headers.get("Content-Length")
+                    if cl and cl.isdigit() and int(cl) > max_bytes:
+                        logger.warning("小红书图片过大已跳过: %.2f MB", int(cl) / 1024 / 1024)
+                        return None
+                    suffix = _IMAGE_EXT_BY_CT.get(ct, ".jpg")
+                    fd, tmp = tempfile.mkstemp(suffix=suffix, prefix="bktools_img_")
+                    downloaded = 0
+                    try:
+                        with os.fdopen(fd, "wb") as fh:
+                            async for chunk in resp.content.iter_chunked(16384):
+                                downloaded += len(chunk)
+                                if downloaded > max_bytes:
+                                    raise ValueError("图片超出大小限制")
+                                fh.write(chunk)
+                    except BaseException:
+                        try:
+                            os.unlink(tmp)
+                        except OSError:
+                            pass
+                        tmp = ""
+                        raise
+                    if downloaded <= 0:
+                        try:
+                            os.unlink(tmp)
+                        except OSError:
+                            pass
+                        continue
+                    logger.debug("图片下载成功: %s（%d 字节）", u, downloaded)
+                    return tmp
+        except asyncio.CancelledError:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            raise
+        except Exception as ex:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            logger.debug("图片下载失败: %s（%s）", u, ex)
+    if last_status:
+        logger.warning("图片下载失败: HTTP %d（%s）", last_status, u)
+    return None
 
 
 async def _get_url_content_length(url: str, timeout_sec: int = 15) -> Optional[int]:
@@ -8183,9 +8330,34 @@ class BKToolsPlugin(Star):
             if joined:
                 await _deliver(original.plain_result(joined), "文案")
 
-        # 2) 图片：原样以 Image 组件逐张发送
+        # 2) 图片：先由服务器带 Referer/浏览器 UA 下载到临时文件再发本地图，
+        #    避免 QQ 官方适配器直接拉 xhscdn 时缺 Referer 被 403；
+        #    下载失败再退回原 URL 图片组件（OneBot 等适配器可自行下载）。
         for idx, comp in enumerate(images, 1):
-            await _deliver(original.chain_result([comp]), f"图片({idx})")
+            url = _image_public_url(comp) or _safe_component_url(comp)
+            ok = False
+            tmp = ""
+            if url:
+                try:
+                    tmp = await _download_image_file(url) or ""
+                    if tmp:
+                        local = _make_local_image_node(tmp)
+                        if local is not None:
+                            ok = await _deliver(original.chain_result([local]), f"图片({idx})")
+                        if ok:
+                            logger.info("小红书图片(%d)已下载并私聊发送: %s", idx, url)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as ex:
+                    logger.warning("小红书图片下载/私聊发送失败: %s", ex)
+                finally:
+                    if tmp:
+                        try:
+                            os.remove(tmp)
+                        except OSError:
+                            pass
+            if not ok:
+                await _deliver(original.chain_result([comp]), f"图片({idx})")
 
         # 3) 视频：服务器下载后作为文件附件上传，失败再退化为 Video 组件
         for idx, comp in enumerate(videos, 1):
