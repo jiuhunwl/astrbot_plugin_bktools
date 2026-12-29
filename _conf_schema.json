@@ -542,6 +542,44 @@
         },
         "hint": "在作品文字信息末尾保留用户发送的原始链接，便于回溯。"
       },
+      "xhs_private_delivery": {
+        "description": "小红书解析结果私聊发送",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后，小红书笔记在群内解析时不再把结果/链接发到群里，而是私聊发给发送者，群内只提示“已私聊发送”；私聊解析时同样按下面配置的格式发送。适合规避群聊里 xiaohongshu.com / xhslink.com 链接被 QQ 风控拦截。仅对小红书链接生效。"
+      },
+      "xhs_private_format": {
+        "description": "小红书私聊发送格式",
+        "type": "string",
+        "options": [
+          "media",
+          "attachment",
+          "detail"
+        ],
+        "default": "media",
+        "condition": {
+          "xhs_private_delivery": true
+        },
+        "hint": "media（默认）：先发文案文本（标题/作者/正文/标签），图片逐张发原图，视频由服务器下载后作为文件附件私聊发送；attachment：把详情（含媒体直链）写成 .txt 文件作为私聊附件；detail：按现有版式（文本/卡片/合并转发）直接私聊发送。"
+      },
+      "xhs_private_group_notice": {
+        "description": "群内私聊发送提示",
+        "type": "string",
+        "default": "已将小红书解析结果私聊发送，请查看私聊消息。",
+        "condition": {
+          "xhs_private_delivery": true
+        },
+        "hint": "仅群聊触发时发送到群内；支持 {user} 占位符（替换为发送者昵称）。留空则不发送提示。"
+      },
+      "xhs_private_fallback_group": {
+        "description": "私聊发送失败时回退到群内发送",
+        "type": "bool",
+        "default": true,
+        "condition": {
+          "xhs_private_delivery": true
+        },
+        "hint": "私聊通道不可用时（未添加好友、官方机器人群内拿不到用户私聊 openid 等），把解析结果发回触发解析的原会话，避免结果丢失。"
+      },
       "batch_full_response_mode": {
         "description": "批量超阈值时完整响应的发送方式",
         "type": "string",
@@ -590,6 +628,12 @@
         "type": "bool",
         "default": true,
         "hint": "把多个文本节点、图集续页、视频/音频本体收敛成一张卡片，防止官方机器人刷屏。「正在解析」提示不受这个开关影响，由 official_opening 单独控制。只在支持 Markdown 卡片的平台生效；关闭后恢复原有的多条消息行为。"
+      },
+      "official_pack_forward": {
+        "description": "官方机器人打包消息（节点折叠成一条 Markdown）",
+        "type": "bool",
+        "default": false,
+        "hint": "QQ 官方发送接口没有合并转发类型（msg_type 仅 0/2/7/8），合并转发只在接收方向存在。开启后把一次解析的全部节点按序折叠进一条自定义 Markdown（节点之间用独占一行的 *** 分隔，图片按官方语法内嵌），经官方卡片通道一次发出，形态最接近 NapCat 的合并转发；关闭时沿用「卡片 + 逐条组件」的现有版式。仅在支持 Markdown 卡片的平台（qq_official）生效。"
       },
       "official_opening": {
         "description": "官方机器人也发「正在解析」提示",

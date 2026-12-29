@@ -4,6 +4,38 @@
 
 格式参考 Keep a Changelog，并遵循语义化版本管理思路。
 
+## [v1.7.51] - 2026-12-29
+
+### Changed
+
+- **小红书私聊投递改为媒体直发（`xhs_private_format=media`，新默认）**：
+  - 文案（标题/作者/正文/标签）先发一条纯文本，并去掉「原始链接」行；
+  - 图片以 `Image` 组件逐张私聊发送原图；
+  - 视频由服务器下载到临时文件，经 OneBot `upload_private_file`（base64，
+    上限 64 MB）作为视频文件附件发给私聊；下载/上传失败时退化为 `Video` 组件；
+  - 任意一段失败且开启 `xhs_private_fallback_group` 时，仅把失败的那一段
+    回退到原会话，已成功的不重复发。
+  - 原 `attachment`（详情 .txt）与 `detail`（原版式）两种格式保留可选。
+  - 新增 3 项媒体模式测试，`tests/test_xhs_private_delivery.py` 共 9 项。
+
+## [v1.7.50] - 2026-12-29
+
+### Added
+
+- **小红书解析结果私聊投递**：配置 `message.xhs_private_delivery`（默认关闭）开启后，
+  群内解析小红书链接不再把结果/链接发到群里，而是投递到发送者私聊，群内只发送
+  「已私聊发送」提示（`xhs_private_group_notice`，支持 `{user}` 昵称占位符）。
+  - `xhs_private_format=attachment`（默认）：把标题/作者/正文/标签/媒体直链/原始
+    链接写成 `BKtools_小红书详情_*.txt` 附件，经 OneBot `upload_private_file` 或
+    AstrBot 主动消息通道私聊发送，消息正文不含外链；
+  - `xhs_private_format=detail`：沿用现有文本/卡片/图片/视频/合并转发版式直接发到
+    私聊（平台 id + `FriendMessage` + 发送者 ID）；
+  - 私聊解析时同样按所选格式投递；私聊发送失败可按 `xhs_private_fallback_group`
+    （默认开）回退到原会话发送，否则群内提示失败原因；
+  - 小红书私聊投递时跳过批量完整 JSON 文件分支，避免把原始 JSON 发到私聊。
+  - 新增 `tests/test_xhs_private_delivery.py`（6 项：附件内容、私聊会话目标、群内
+    只发提示、昵称占位符、失败回退、非小红书链接不受影响），全套 528 条测试通过。
+
 ## [v1.7.49] - 2026-12-17
 
 ### Changed

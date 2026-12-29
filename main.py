@@ -251,7 +251,7 @@ except ImportError:
     )
 
 
-PLUGIN_VERSION = "1.7.49"
+PLUGIN_VERSION = "1.7.51"
 
 
 def _cfg(root: Any, *keys: str, default: Any = None) -> Any:
@@ -2551,32 +2551,47 @@ def _make_image_node(url: str) -> Optional[Image]:
     if not url:
         return None
     u = str(url).strip()
+    node: Any = None
     try:
         maker = getattr(Image, "fromURL", None)
         if callable(maker):
-            return maker(u)  # type: ignore[return-value]
+            node = maker(u)
+    except Exception:
+        node = None
+    if node is None:
+        try:
+            node = Image(file=u)
+        except Exception:
+            return None
+    try:
+        # 标记媒体类型：私聊媒体投递按此分流（测试桩里各组件共用同一个类）
+        setattr(node, "_bktools_media_kind", "image")
     except Exception:
         pass
-    try:
-        return Image(file=u)
-    except Exception:
-        return None
+    return node
 
 
 def _make_video_node(url: str) -> Optional[Video]:
     if not url:
         return None
     u = str(url).strip()
+    node: Any = None
     try:
         maker = getattr(Video, "fromURL", None)
         if callable(maker):
-            return maker(u)
+            node = maker(u)
+    except Exception:
+        node = None
+    if node is None:
+        try:
+            node = Video(file=u)
+        except Exception:
+            return None
+    try:
+        setattr(node, "_bktools_media_kind", "video")
     except Exception:
         pass
-    try:
-        return Video(file=u)
-    except Exception:
-        return None
+    return node
 
 
 def _chain_to_forward_nodes(
@@ -2597,6 +2612,427 @@ def _chain_to_forward_nodes(
         else:
             flat.append(Node(name=sender_name, uin=sender_id, content=[n]))
     return flat
+
+
+# ── 官方机器人「打包消息」：把 Nodes 折叠成一条自定义 Markdown ──────────────
+# QQ 官方发送接口没有合并转发类型（msg_type 只有 0 文本 / 2 Markdown / 7 富媒体 /
+# 8 图文卡片），合并转发（入站 message_type=102 聊天记录）只存在于接收方向。
+# 官方机器人生态里的通用做法是把 Nodes 全部节点折叠进一条自定义 Markdown
+# （msg_type=2）：节点正文按序展开、相邻节点用独占一行的 `***` 分隔，图片用官方
+# Markdown 图片语法内嵌（`![alt #wpx #hpx](url)`），整份内容一次发出。参考
+# QBridge 的 send_group_forward_msg 实现（节点按序展开、分隔线隔开）。
+_OFFICIAL_PACK_NODE_SEP = "\n\n***\n\n"
+_OFFICIAL_PACK_MAX_CHARS = 4000
+
+
+def _component_http_url(comp: Any) -> str:
+    """取组件的公网 URL：先按组件属性取，测试桩等只填位置参数时再看 args。"""
+    url = _image_public_url(comp)
+    if url:
+        return url
+    args = getattr(comp, "args", None)
+    if isinstance(args, (tuple, list)):
+        for arg in args:
+            if isinstance(arg, str) and arg.startswith(("http://", "https://")):
+                return arg.strip()
+    return ""
+
+
+def _node_component_to_markdown(comp: Any) -> str:
+    """单个消息组件 → 官方 Markdown 片段；节点文本保留原样，媒体转链接/图片。"""
+    if comp is None:
+        return ""
+    if isinstance(comp, Plain):
+        return str(getattr(comp, "text", "") or "").strip()
+    if isinstance(comp, Image):
+        url = _component_http_url(comp)
+        return _qq_md_image(url, 320, 240, alt="image") if url else ""
+    if isinstance(comp, Video):
+        url = _component_http_url(comp)
+        return f"[▶ 视频]({url})" if url else ""
+    if isinstance(comp, Record):
+        url = _component_http_url(comp)
+        return f"[🎵 音频]({url})" if url else ""
+    if isinstance(comp, File):
+        url = _component_http_url(comp)
+        name = str(getattr(comp, "name", "") or "文件").strip() or "文件"
+        return f"[📎 {name}]({url})" if url else ""
+    return ""
+
+
+def _fold_nodes_to_official_markdown(
+    nodes: Iterable[Any], max_chars: int = _OFFICIAL_PACK_MAX_CHARS
+) -> str:
+    """把合并转发 Nodes 折叠成一条官方自定义 Markdown（官方渠道的打包形态）。
+
+    节点之间用 `***`（QQ 原生 Markdown 支持的水平分割线）隔开，效果等同
+    NapCat 合并转发里一条条节点按序排开；超长时在节点边界截断并标注折叠，
+    避免整条消息超过平台上限被拒收。
+    """
+    parts: List[str] = []
+    for node in nodes or []:
+        content = getattr(node, "content", None) or []
+        if not isinstance(content, (list, tuple)):
+            content = [content]
+        lines: List[str] = []
+        for comp in content:
+            piece = _node_component_to_markdown(comp)
+            if piece:
+                lines.append(piece)
+        text = "\n".join(lines).strip()
+        if text:
+            parts.append(text)
+    if not parts:
+        return ""
+    limit = max(500, int(max_chars or _OFFICIAL_PACK_MAX_CHARS))
+    out = ""
+    for part in parts:
+        candidate = part if not out else out + _OFFICIAL_PACK_NODE_SEP + part
+        if len(candidate) > limit and out:
+            out += "\n\n…（内容过长已折叠）"
+            break
+        out = candidate
+    if len(out) > limit:
+        out = out[: limit - 1] + "…"
+    return out
+
+
+# ── 小红书解析结果私聊投递：群内只发提示，结果进入发送者私聊 ──────────────────
+# 群聊里的 xiaohongshu.com / xhslink.com 链接容易被 QQ 客户端或平台风控拦成
+# 「安全提示」，私聊通道相对宽松；默认把解析详情写成一个 .txt 附件投递到私聊，
+# 消息正文只有文件名、不含任何外链。
+_XHS_PRIVATE_DEFAULT_NOTICE = "已将小红书解析结果私聊发送，请查看私聊消息。"
+_XHS_PRIVATE_FAIL_NOTICE = "私聊发送失败，请先添加机器人好友或私聊机器人后再试。"
+
+
+def _safe_component_url(comp: Any) -> str:
+    """取组件的可读来源地址；File.file 属性可能触发同步下载，改用 file_。"""
+    attrs = ("url", "path", "file_") if isinstance(comp, File) else ("url", "file", "path")
+    for attr in attrs:
+        try:
+            val = getattr(comp, attr, None)
+        except Exception:
+            val = None
+        if isinstance(val, str) and val.strip() and not val.strip().startswith("base64://"):
+            return val.strip()
+    args = getattr(comp, "args", None)
+    if isinstance(args, (tuple, list)):
+        for arg in args:
+            if isinstance(arg, str) and arg.strip() and not arg.strip().startswith("base64://"):
+                return arg.strip()
+    return ""
+
+
+def _node_detail_lines(node: Any) -> List[str]:
+    """合并转发节点 → 纯文本详情行（递归展开节点内容）。"""
+    content = getattr(node, "content", None) or []
+    if not isinstance(content, (list, tuple)):
+        content = [content]
+    lines: List[str] = []
+    for comp in content:
+        lines.extend(_component_detail_lines(comp))
+    return lines
+
+
+def _component_detail_lines(comp: Any) -> List[str]:
+    """单个消息组件 → 纯文本详情行（用于详情附件与 OneBot 私聊兜底）。"""
+    if comp is None:
+        return []
+    # Plain 放在最前：测试桩里各组件共用同一个类，不能再按后面的 Node/Nodes 分支判走。
+    if isinstance(comp, Plain):
+        text = str(getattr(comp, "text", "") or "").strip()
+        return [text] if text else []
+    if isinstance(comp, Nodes):
+        lines: List[str] = []
+        for node in getattr(comp, "nodes", None) or []:
+            lines.extend(_node_detail_lines(node))
+        return lines
+    if isinstance(comp, Node):
+        return _node_detail_lines(comp)
+    if isinstance(comp, At):
+        qq = str(getattr(comp, "qq", "") or "").strip()
+        return [f"@{qq}"] if qq else []
+    if isinstance(comp, Image):
+        url = _safe_component_url(comp)
+        return [f"🖼 图片：{url}" if url else "🖼 图片"]
+    if isinstance(comp, Video):
+        url = _safe_component_url(comp)
+        return [f"🎬 视频：{url}" if url else "🎬 视频"]
+    if isinstance(comp, Record):
+        url = _safe_component_url(comp)
+        return [f"🎵 音频：{url}" if url else "🎵 音频"]
+    if isinstance(comp, File):
+        fname = str(getattr(comp, "name", "") or "文件").strip() or "文件"
+        url = _safe_component_url(comp)
+        return [f"📎 文件：{fname}（{url}）" if url else f"📎 文件：{fname}"]
+    # 按钮等可移植组件：旧版本没有 ActionRow/Button 时走通用属性兜底
+    for attr in ("fallback_text", "text", "label"):
+        val = getattr(comp, attr, None)
+        if isinstance(val, str) and val.strip():
+            return [val.strip()]
+    args = getattr(comp, "args", None)
+    if isinstance(args, (tuple, list)):
+        parts = [str(a).strip() for a in args if isinstance(a, str) and a.strip()]
+        if parts:
+            return [" ".join(parts)]
+    kwargs = getattr(comp, "kwargs", None)
+    if isinstance(kwargs, dict):
+        parts = [
+            str(v).strip()
+            for k, v in kwargs.items()
+            if k in ("name", "file", "url", "text") and isinstance(v, str) and v.strip()
+        ]
+        if parts:
+            return [" ".join(parts)]
+    return []
+
+
+def _message_result_components(result: Any) -> List[Any]:
+    """从 MessageEventResult / MessageChain / 测试桩元组中取出组件列表。"""
+    chain = getattr(result, "chain", None)
+    if chain is not None:
+        return list(chain)
+    if isinstance(result, tuple) and len(result) == 2 and result[0] in ("plain", "chain"):
+        kind, payload = result
+        if kind == "plain":
+            return [Plain(str(payload))]
+        return list(payload) if isinstance(payload, (list, tuple)) else [payload]
+    if isinstance(result, (list, tuple)):
+        return list(result)
+    if isinstance(result, str):
+        return [Plain(result)]
+    return []
+
+
+def _message_result_detail_text(result: Any) -> str:
+    """把一次发送结果还原成可读文本（详情附件正文）。"""
+    lines: List[str] = []
+    for comp in _message_result_components(result):
+        lines.extend(_component_detail_lines(comp))
+    return "\n".join(line for line in lines if line.strip()).strip()
+
+
+def _message_result_to_onebot_segments(result: Any) -> List[Dict[str, Any]]:
+    """把发送结果转换为 OneBot 私聊消息段；合并转发节点展开成文本。"""
+    segments: List[Dict[str, Any]] = []
+    for comp in _message_result_components(result):
+        if comp is None:
+            continue
+        if isinstance(comp, Plain):
+            text = str(getattr(comp, "text", "") or "")
+            if text.strip():
+                segments.append({"type": "text", "data": {"text": text}})
+            continue
+        if isinstance(comp, Nodes):
+            for node in getattr(comp, "nodes", None) or []:
+                lines = _node_detail_lines(node)
+                if lines:
+                    segments.append({"type": "text", "data": {"text": "\n".join(lines)}})
+            continue
+        if isinstance(comp, Node):
+            lines = _node_detail_lines(comp)
+            if lines:
+                segments.append({"type": "text", "data": {"text": "\n".join(lines)}})
+            continue
+        if isinstance(comp, At):
+            qq = str(getattr(comp, "qq", "") or "").strip()
+            if qq:
+                segments.append({"type": "at", "data": {"qq": qq}})
+        elif isinstance(comp, Image):
+            url = _safe_component_url(comp)
+            if url:
+                segments.append({"type": "image", "data": {"file": url}})
+        elif isinstance(comp, Video):
+            url = _safe_component_url(comp)
+            if url:
+                segments.append({"type": "video", "data": {"file": url}})
+        elif isinstance(comp, Record):
+            url = _safe_component_url(comp)
+            if url:
+                segments.append({"type": "record", "data": {"file": url}})
+        else:
+            lines = _component_detail_lines(comp)
+            text = "\n".join(line for line in lines if line.strip())
+            if text:
+                segments.append({"type": "text", "data": {"text": text}})
+    return segments
+
+
+class _GrouplessMessageObject:
+    """屏蔽原消息上的群标识：私聊文件上传等辅助逻辑据此走 user_id 分支。"""
+
+    def __init__(self, original: Any):
+        self._original = original
+
+    def __getattr__(self, name: str) -> Any:
+        if name in ("group_id", "room_id", "channel_id"):
+            return ""
+        return getattr(self._original, name)
+
+
+class _XhsPrivateDeliveryEvent:
+    """把 event.send 重定向到发送者私聊的轻量事件代理。
+
+    - attachment=True：不发任何即时消息，把结果序列化成文本缓存，流程结束后
+      统一写成一个 .txt 附件投递到私聊；
+    - media=True：缓存文本/图片/视频/文件组件，流程结束后按「文本消息 → 图片
+      → 视频文件附件」逐条投递到私聊（视频由服务器下载后以文件方式上传）；
+    - 两者都不是：每个发送结果直接走私聊通道（文本/图片/视频/卡片）；
+    - 私聊通道失败且 fallback_group=True 时回退到原会话发送，保证结果不丢。
+    """
+
+    _bktools_xhs_private_proxy = True
+
+    def __init__(
+        self,
+        plugin: Any,
+        event: Any,
+        *,
+        attachment: bool,
+        fallback_group: bool,
+        target_id: str,
+        target_umo: str,
+        source_link: str,
+        media: bool = False,
+    ):
+        self._plugin = plugin
+        self._event = event
+        self._attachment = bool(attachment)
+        self._media = bool(media) and not self._attachment
+        self._fallback_group = bool(fallback_group)
+        self._target_id = target_id
+        self._target_umo = target_umo
+        self._source_link = source_link
+        self._buffer: List[str] = []
+        self._media_components: List[Any] = []
+        self.sent_ok = 0
+        self.had_failure = False
+        self.fell_back_to_group = False
+        if self._media:
+            self._bktools_xhs_private_media_proxy = True
+
+    @property
+    def original_event(self) -> Any:
+        return self._event
+
+    @property
+    def attachment_mode(self) -> bool:
+        return self._attachment
+
+    @property
+    def media_mode(self) -> bool:
+        return self._media
+
+    @property
+    def media_components(self) -> List[Any]:
+        return self._media_components
+
+    @property
+    def target_id(self) -> str:
+        return self._target_id
+
+    @property
+    def target_umo(self) -> str:
+        return self._target_umo
+
+    @property
+    def source_link(self) -> str:
+        return self._source_link
+
+    @property
+    def buffered_text(self) -> str:
+        return "\n\n".join(part for part in self._buffer if part).strip()
+
+    @property
+    def message_obj(self) -> Any:
+        original = getattr(self._event, "message_obj", None)
+        return _GrouplessMessageObject(original if original is not None else object())
+
+    @property
+    def group_id(self) -> str:
+        return ""
+
+    @property
+    def room_id(self) -> str:
+        return ""
+
+    @property
+    def channel_id(self) -> str:
+        return ""
+
+    @property
+    def unified_msg_origin(self) -> str:
+        return self._target_umo
+
+    def get_group_id(self) -> str:
+        return ""
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._event, name)
+
+    async def send(self, result: Any) -> None:
+        if self._attachment:
+            text = _message_result_detail_text(result)
+            if text:
+                self._buffer.append(text)
+            return
+        if self._media:
+            for comp in _message_result_components(result):
+                if comp is None:
+                    continue
+                # Plain 与已标记媒体放最前：测试桩里各组件共用同一个类，
+                # 不能先按 Nodes/Node 判走。
+                if isinstance(comp, Plain) or getattr(comp, "_bktools_media_kind", ""):
+                    self._media_components.append(comp)
+                elif isinstance(comp, Nodes):
+                    for node in getattr(comp, "nodes", None) or []:
+                        self._media_components.extend(
+                            getattr(node, "content", None) or []
+                        )
+                elif isinstance(comp, Node):
+                    self._media_components.extend(getattr(comp, "content", None) or [])
+                else:
+                    self._media_components.append(comp)
+            return
+        try:
+            await self._plugin._send_private_result(
+                self._event,
+                result,
+                target_id=self._target_id,
+                target_umo=self._target_umo,
+                source_link=self._source_link,
+            )
+            self.sent_ok += 1
+        except Exception as ex:
+            self.had_failure = True
+            if not self._fallback_group:
+                raise
+            logger.warning(
+                "小红书解析结果私聊发送失败，按配置回退到原会话发送: %s", ex
+            )
+            await self._event.send(result)
+            self.fell_back_to_group = True
+
+    async def flush_attachment(self) -> bool:
+        if not self._attachment or not self.buffered_text:
+            return False
+        ok = await self._plugin._send_xhs_private_attachment(self)
+        if ok:
+            self.sent_ok += 1
+        elif not self.fell_back_to_group:
+            self.had_failure = True
+        return ok
+
+    async def flush_media(self) -> bool:
+        """按文本/图片/视频把缓存组件投递到私聊，返回是否全部成功。"""
+        if not self._media or not self._media_components:
+            return False
+        ok = await self._plugin._send_xhs_private_media(self)
+        if ok:
+            self.sent_ok += 1
+        elif not self.fell_back_to_group:
+            self.had_failure = True
+        return ok
 
 
 class AlistUploader:
@@ -5272,6 +5708,7 @@ class BKToolsPlugin(Star):
         blob: bytes,
         label: str,
         transport: str = "auto",
+        max_mb_override: Optional[int] = None,
     ) -> bool:
         """跨容器发送文件：走 OneBot 标准 upload_group_file / upload_private_file。
 
@@ -5305,7 +5742,8 @@ class BKToolsPlugin(Star):
         limits = self._runtime_limits_cfg()
         payload_file = ""
         if transport != "path":
-            max_mb = max(1, _to_int(limits.get("file_base64_max_mb"), 8))
+            default_max_mb = _to_int(limits.get("file_base64_max_mb"), 8)
+            max_mb = max(1, int(max_mb_override if max_mb_override is not None else default_max_mb))
             max_bytes = max_mb * 1024 * 1024
             if len(blob) <= max_bytes:
                 payload_file = "base64://" + base64.b64encode(blob).decode("ascii")
@@ -6452,6 +6890,16 @@ class BKToolsPlugin(Star):
                 "%s平台 %s 不支持合并转发（平台原生限制），按 %d 个节点逐条发送",
                 label, caps["name"], len(forward_nodes),
             )
+            if self._official_pack_forward_enabled(event):
+                # 官方机器人「打包消息」：没有合并转发类型，节点折叠成一条
+                # 自定义 Markdown（*** 分隔）一次发出，形态接近合并转发。
+                logger.debug(
+                    "%s平台 %s 无合并转发类型，改用打包消息（%d 个节点 → 1 条 Markdown）",
+                    label, caps["name"], len(forward_nodes),
+                )
+                return await self._send_official_packed_markdown(
+                    event, forward_nodes, parse_token, label, link_url=link_url
+                )
             return await self._send_forward_as_plain(
                 event, forward_nodes, parse_token, label,
                 link_url=link_url, live_pairs=live_pairs,
@@ -6842,6 +7290,63 @@ class BKToolsPlugin(Star):
             return bool(msg_cfg.get("official_merge_output", True))
         except Exception:
             return False
+
+    def _official_pack_forward_enabled(self, event: AstrMessageEvent) -> bool:
+        """官方机器人是否把 Nodes 折叠成单条自定义 Markdown（打包消息）。
+
+        默认关闭：现有多节点路径已经把纯文本节点合成一张卡片，图集/视频还有
+        专属版式；打开后全部节点（含媒体链接）折叠成一条 Markdown 一次发出，
+        形态最接近 NapCat 的合并转发。只在支持卡片 + Markdown 的平台生效。
+        """
+        try:
+            msg_cfg = _cfg(self._runtime_config(), "message", default={}) or {}
+            if not bool(msg_cfg.get("official_pack_forward", False)):
+                return False
+            caps = self._adapter_caps(event)
+            if not (caps.get("card") and caps.get("markdown")):
+                return False
+            return self._official_markdown_enabled(event)
+        except Exception:
+            return False
+
+    async def _send_official_packed_markdown(
+        self,
+        event: AstrMessageEvent,
+        forward_nodes: List[Node],
+        parse_token: Tuple[str, int],
+        label: str,
+        link_url: Optional[str] = None,
+    ) -> bool:
+        """官方机器人打包消息：全部节点折叠成一条自定义 Markdown 发送。
+
+        官方发送接口没有合并转发类 msg_type，这里把 Nodes 展开成一条
+        Markdown（节点之间 `***` 分隔），经官方卡片通道（msg_type=2，可挂
+        keyboard 按钮）一次发出；纯媒体节点没有可折叠文本时退回逐组件发送。
+        """
+        if self._is_parse_cancelled(parse_token):
+            logger.info("%s发送前收到停止解析指令", label)
+            return False
+        md = _fold_nodes_to_official_markdown(forward_nodes)
+        if not md:
+            return await self._send_forward_as_plain(
+                event, forward_nodes, parse_token, label, link_url=link_url
+            )
+        if self._output_style(event) == "card":
+            md = _markdownize_card_text(md)
+        button_rows: List[Any] = []
+        try:
+            if link_url and self._official_buttons_enabled(event):
+                button_rows = self._official_button_rows(md, link_url)
+        except Exception as ex:
+            logger.debug("%s打包消息按钮构造失败，按无按钮发送: %s", label, ex)
+            button_rows = []
+        outcome = await self._send_official_card(
+            event, md, button_rows, f"{label}打包", parse_token=parse_token
+        )
+        if outcome == "ok":
+            return True
+        logger.warning("%s官方打包消息未确认送达（%s）", label, outcome)
+        return False
 
     def _merge_plain_nodes(
         self, event: AstrMessageEvent, nodes: List[Any], max_chars: int
@@ -7328,6 +7833,389 @@ class BKToolsPlugin(Star):
             setattr(event, "_bktools_opening_sent", True)
         except Exception:
             pass
+
+    # ── 小红书解析结果私聊投递 ─────────────────────────────────────────────
+    def _xhs_private_config(self) -> Tuple[bool, str, str, bool]:
+        """读取小红书私聊投递配置：enabled / format / group_notice / fallback。
+
+        format:
+        - media（默认）：文案文本 + 图片原图 + 视频下载后作为文件附件；
+        - attachment：全部详情写成 .txt 附件；
+        - detail：按原版式（文本/卡片/合并转发）直接私聊。
+        """
+        msg_cfg = _cfg(self._runtime_config(), "message", default={}) or {}
+        enabled = bool(msg_cfg.get("xhs_private_delivery", False))
+        fmt = str(msg_cfg.get("xhs_private_format", "media") or "media").strip().lower()
+        if fmt not in ("media", "attachment", "detail"):
+            fmt = "media"
+        raw_notice = msg_cfg.get("xhs_private_group_notice", None)
+        notice = _XHS_PRIVATE_DEFAULT_NOTICE if raw_notice is None else str(raw_notice)
+        fallback = bool(msg_cfg.get("xhs_private_fallback_group", True))
+        return enabled, fmt, notice, fallback
+
+    def _format_xhs_group_notice(self, notice: str, event: AstrMessageEvent) -> str:
+        text = str(notice or "")
+        if "{user}" in text:
+            text = text.replace("{user}", self._event_nickname(event) or "")
+        return text.strip()
+
+    def _private_target_for_event(self, event: AstrMessageEvent) -> Tuple[str, str]:
+        """推导发送者的私聊目标 ID 与 unified_msg_origin（platform_id:FriendMessage:id）。"""
+        sender = self._event_sender_id(event)
+        if not sender or sender in ("unknown", "0"):
+            raise ValueError("无法确定私聊目标用户 ID")
+        platform_id = ""
+        getter = getattr(event, "get_platform_id", None)
+        if callable(getter):
+            try:
+                platform_id = str(getter() or "").strip()
+            except Exception:
+                platform_id = ""
+        if not platform_id:
+            meta = getattr(event, "platform_meta", None)
+            platform_id = str(getattr(meta, "id", "") or "").strip()
+        if not platform_id:
+            umo = str(getattr(event, "unified_msg_origin", "") or "")
+            platform_id = umo.split(":", 1)[0].strip() if umo else ""
+        if not platform_id:
+            raise ValueError("无法确定平台实例 ID（platform_meta.id 为空）")
+        target = sender
+        message_obj = getattr(event, "message_obj", None)
+        raw = getattr(message_obj, "raw_message", None)
+        author = getattr(raw, "author", None) if raw is not None else None
+        for obj in (author, getattr(message_obj, "sender", None)):
+            if obj is None:
+                continue
+            try:
+                val = obj.get("user_openid") if isinstance(obj, dict) else getattr(obj, "user_openid", None)
+            except Exception:
+                val = None
+            if isinstance(val, str) and val.strip():
+                target = val.strip()
+                break
+        try:
+            mtype = event.get_message_type()
+            mtype_val = getattr(mtype, "value", str(mtype))
+        except Exception:
+            mtype_val = ""
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        if mtype_val == "FriendMessage" and umo:
+            return target, umo
+        return target, f"{platform_id}:FriendMessage:{target}"
+
+    async def _send_private_via_onebot(
+        self, event: AstrMessageEvent, result: Any, target_id: str
+    ) -> bool:
+        """OneBot 兜底：直接 call_action send_private_msg（群临时会话/好友均可）。"""
+        bot = getattr(event, "bot", None)
+        call_action = getattr(bot, "call_action", None)
+        if not callable(call_action):
+            return False
+        tid = str(target_id or "").strip()
+        if not tid.isdigit():
+            return False
+        segments = _message_result_to_onebot_segments(result)
+        if not segments:
+            return False
+        await call_action("send_private_msg", user_id=int(tid), message=segments)
+        logger.info("小红书解析结果已通过 OneBot send_private_msg 私聊发送：target=%s", tid)
+        return True
+
+    async def _send_private_result(
+        self,
+        event: AstrMessageEvent,
+        result: Any,
+        *,
+        target_id: Optional[str] = None,
+        target_umo: Optional[str] = None,
+        source_link: str = "",
+    ) -> bool:
+        """把一条发送结果投递到私聊：优先 AstrBot context.send_message，再 OneBot 兜底。"""
+        if not target_id or not target_umo:
+            tid, tumo = self._private_target_for_event(event)
+            target_id = target_id or tid
+            target_umo = target_umo or tumo
+        errors: List[Exception] = []
+        ctx = getattr(self, "context", None)
+        ctx_send = getattr(ctx, "send_message", None) if ctx is not None else None
+        if callable(ctx_send):
+            try:
+                ret = await ctx_send(target_umo, result)
+                if ret is not False:
+                    logger.info("小红书解析结果已私聊发送：target=%s", target_id)
+                    return True
+                errors.append(RuntimeError("context.send_message 返回 False（未找到匹配平台）"))
+            except asyncio.CancelledError:
+                raise
+            except Exception as ex:
+                errors.append(ex)
+        try:
+            if await self._send_private_via_onebot(event, result, target_id):
+                return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as ex:
+            errors.append(ex)
+        if errors:
+            raise errors[-1]
+        raise RuntimeError("当前平台不支持主动私聊发送")
+
+    async def _send_group_notice(self, event: AstrMessageEvent, text: str) -> None:
+        text = str(text or "").strip()
+        if not text:
+            return
+        try:
+            await event.send(event.plain_result(text))
+        except Exception as ex:
+            logger.warning("群内私聊发送提示发送失败: %s", ex)
+
+    async def _send_xhs_private_attachment(
+        self, proxy: _XhsPrivateDeliveryEvent
+    ) -> bool:
+        """把小红书详情写成一个 .txt 附件投递到发送者私聊。
+
+        失败时依次尝试：OneBot upload_private_file → context 发送 File 组件 →
+        纯文本私聊 →（允许回退时）原会话文件/文本发送。
+        """
+        body = proxy.buffered_text
+        if not body:
+            return False
+        original = proxy.original_event
+        link = (proxy.source_link or "").strip()
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        fname = f"BKtools_小红书详情_{stamp}_{os.getpid() % 10000}.txt"
+        header = "【小红书解析详情】\n"
+        if link:
+            header += f"原始链接：{link}\n"
+        header += f"生成时间：{time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+        header += "=" * 32 + "\n"
+        content = header + body + "\n"
+        data = content.encode("utf-8-sig")
+
+        batch_cfg = _cfg(self._runtime_config(), "batch_output", default={}) or {}
+        transport = str(batch_cfg.get("file_transport", "auto") or "auto").strip().lower()
+        if transport not in ("auto", "base64", "path"):
+            transport = "auto"
+
+        fdir = os.path.join(tempfile.gettempdir(), "bktools_private")
+        fpath = ""
+        try:
+            os.makedirs(fdir, exist_ok=True)
+            fpath = os.path.join(fdir, fname)
+            with open(fpath, "wb") as fh:
+                fh.write(data)
+        except OSError as ex:
+            logger.warning("写小红书详情附件失败: %s", ex)
+            fpath = ""
+
+        ok = False
+        try:
+            # 1) OneBot upload_private_file（base64 传输可跨容器）
+            if fpath:
+                try:
+                    ok = await self._upload_file_via_onebot(
+                        proxy, fpath, fname, data, "小红书详情附件", transport=transport
+                    )
+                except Exception as ex:
+                    logger.warning("小红书私聊附件 OneBot 上传异常: %s", ex)
+            # 2) AstrBot 主动消息通道发送 File 组件
+            if not ok and fpath:
+                try:
+                    file_result = original.chain_result([File(name=fname, file=fpath)])
+                    await self._send_private_result(
+                        original, file_result,
+                        target_id=proxy.target_id, target_umo=proxy.target_umo,
+                        source_link=link,
+                    )
+                    ok = True
+                except Exception as ex:
+                    logger.warning("小红书私聊附件发送失败: %s", ex)
+            # 3) 纯文本私聊兜底（附件不可用时至少让详情送达）
+            if not ok:
+                try:
+                    await self._send_private_result(
+                        original, original.plain_result(content),
+                        target_id=proxy.target_id, target_umo=proxy.target_umo,
+                        source_link=link,
+                    )
+                    ok = True
+                except Exception as ex:
+                    logger.warning("小红书私聊附件文本兜底也失败: %s", ex)
+            if ok:
+                logger.info(
+                    "小红书解析详情附件已私聊发送：target=%s，%d 字节",
+                    proxy.target_id, len(data),
+                )
+                return True
+            if not proxy._fallback_group:
+                return False
+
+            # 4) 回退到触发解析的原会话
+            logger.warning("小红书私聊附件发送失败，按配置回退到原会话发送")
+            try:
+                group_id = self._event_group_id(original)
+                gok = False
+                if fpath and group_id:
+                    try:
+                        gok = await self._upload_file_via_onebot(
+                            original, fpath, fname, data,
+                            "小红书详情附件（回退）", transport=transport,
+                        )
+                    except Exception as ex:
+                        logger.warning("小红书详情附件群文件回退失败: %s", ex)
+                if not gok and fpath:
+                    try:
+                        await original.send(
+                            original.chain_result([File(name=fname, file=fpath)])
+                        )
+                        gok = True
+                    except Exception as ex:
+                        logger.warning("小红书详情附件原会话文件发送失败: %s", ex)
+                if not gok:
+                    await original.send(original.plain_result(content))
+                    gok = True
+                if gok:
+                    proxy.fell_back_to_group = True
+                    return False
+            except Exception as ex:
+                logger.warning("小红书详情附件回退发送也失败: %s", ex)
+            return False
+        finally:
+            if fpath:
+                try:
+                    os.remove(fpath)
+                except OSError:
+                    pass
+
+    async def _send_xhs_private_media(
+        self, proxy: _XhsPrivateDeliveryEvent
+    ) -> bool:
+        """媒体模式：文本一条 → 图片逐张 → 视频下载后以文件附件上传私聊。
+
+        视频不在私聊里发链接，统一由服务器下载到临时文件再走
+        `upload_private_file`（base64/共享卷）或 File 组件投递；图片直接以
+        Image 组件发送原图。任何一段失败且允许回退时，只把失败的那一段
+        发回原会话，已成功的不重复发。
+        """
+        comps = list(proxy.media_components)
+        if not comps:
+            return False
+        original = proxy.original_event
+        link = (proxy.source_link or "").strip()
+        text_parts: List[str] = []
+        images: List[Any] = []
+        videos: List[Any] = []
+        others: List[Any] = []
+        for comp in comps:
+            kind = str(getattr(comp, "_bktools_media_kind", "") or "")
+            if not kind:
+                if isinstance(comp, Plain):
+                    kind = "text"
+                elif isinstance(comp, Image):
+                    kind = "image"
+                elif isinstance(comp, Video):
+                    kind = "video"
+            if kind == "text":
+                t = str(getattr(comp, "text", "") or "").strip()
+                if t:
+                    text_parts.append(t)
+            elif kind == "image":
+                images.append(comp)
+            elif kind == "video":
+                videos.append(comp)
+            else:
+                others.append(comp)
+
+        batch_cfg = _cfg(self._runtime_config(), "batch_output", default={}) or {}
+        transport = str(batch_cfg.get("file_transport", "auto") or "auto").strip().lower()
+        if transport not in ("auto", "base64", "path"):
+            transport = "auto"
+
+        delivered = 0
+        failed = 0
+
+        async def _deliver(result: Any, label: str) -> bool:
+            nonlocal delivered, failed
+            try:
+                await self._send_private_result(
+                    original, result,
+                    target_id=proxy.target_id, target_umo=proxy.target_umo,
+                    source_link=link,
+                )
+                delivered += 1
+                return True
+            except asyncio.CancelledError:
+                raise
+            except Exception as ex:
+                failed += 1
+                logger.warning("小红书%s私聊发送失败: %s", label, ex)
+                if proxy._fallback_group:
+                    try:
+                        await original.send(result)
+                        proxy.fell_back_to_group = True
+                    except Exception as ex2:
+                        logger.warning("小红书%s回退原会话发送失败: %s", label, ex2)
+                return False
+
+        # 1) 文案：标题/作者/正文合并成一条文本先发；媒体已直接送达，
+        #    去掉「原始链接」行，避免私聊里也会触发的链接风控。
+        if text_parts:
+            joined = "\n".join(text_parts)
+            joined = "\n".join(
+                ln for ln in joined.splitlines()
+                if not ln.strip().startswith(("原始链接：", "原始链接:"))
+            ).strip()
+            if joined:
+                await _deliver(original.plain_result(joined), "文案")
+
+        # 2) 图片：原样以 Image 组件逐张发送
+        for idx, comp in enumerate(images, 1):
+            await _deliver(original.chain_result([comp]), f"图片({idx})")
+
+        # 3) 视频：服务器下载后作为文件附件上传，失败再退化为 Video 组件
+        for idx, comp in enumerate(videos, 1):
+            url = _image_public_url(comp) or _safe_component_url(comp)
+            sent = False
+            tmp = ""
+            if url:
+                try:
+                    tmp = await _download_video(url) or ""
+                    if tmp:
+                        with open(tmp, "rb") as fh:
+                            blob = fh.read()
+                        stamp = time.strftime("%Y%m%d_%H%M%S")
+                        fname = f"小红书视频_{stamp}_{idx}.mp4"
+                        sent = await self._upload_file_via_onebot(
+                            proxy, tmp, fname, blob, "小红书视频附件",
+                            transport=transport, max_mb_override=64,
+                        )
+                        if sent:
+                            delivered += 1
+                except asyncio.CancelledError:
+                    raise
+                except Exception as ex:
+                    logger.warning("小红书视频下载/上传失败: %s", ex)
+                finally:
+                    if tmp:
+                        try:
+                            os.remove(tmp)
+                        except OSError:
+                            pass
+            if not sent:
+                await _deliver(original.chain_result([comp]), f"视频({idx})")
+
+        # 4) 其他组件（音频/文件/按钮等）按组件逐条发
+        for comp in others:
+            await _deliver(original.chain_result([comp]), "组件")
+
+        if failed:
+            proxy.had_failure = True
+        if delivered:
+            logger.info(
+                "小红书解析结果已私聊投递：target=%s，文本 %d 段，图片 %d 张，视频 %d 个，成功 %d 项，失败 %d 项",
+                proxy.target_id, len(text_parts), len(images), len(videos), delivered, failed,
+            )
+        return delivered > 0
 
     @staticmethod
     def _loads_response_json(raw: bytes, preview_encoding: str = "utf-8") -> Dict[str, Any]:
@@ -7965,6 +8853,80 @@ class BKToolsPlugin(Star):
 
     @_tracked_parse
     async def _reply_short_video(self, event: AstrMessageEvent, link: str) -> None:
+        """短视频解析入口：小红书可按配置改走私聊投递。
+
+        - 群聊命中 xhs_private_delivery：解析结果发到发送者私聊，群内只发提示；
+        - 私聊解析：detail 模式照常直接发，attachment 模式也走详情附件；
+        - 非小红书链接、功能关闭、或已经处于私聊代理事件内时直接走原流程。
+        """
+        if getattr(event, "_bktools_xhs_private_proxy", False):
+            await self._reply_short_video_core(event, link)
+            return
+        try:
+            is_xhs = _is_xhs_url(link)
+        except Exception:
+            is_xhs = False
+        enabled, fmt, notice, fallback = self._xhs_private_config()
+        if not enabled or not is_xhs:
+            await self._reply_short_video_core(event, link)
+            return
+        group_id = self._event_group_id(event)
+        if not group_id and fmt not in ("media", "attachment"):
+            await self._reply_short_video_core(event, link)
+            return
+        try:
+            target_id, target_umo = self._private_target_for_event(event)
+        except Exception as ex:
+            logger.warning("小红书私聊投递目标解析失败，按普通流程发送: %s", ex)
+            await self._reply_short_video_core(event, link)
+            return
+
+        proxy = _XhsPrivateDeliveryEvent(
+            self,
+            event,
+            attachment=(fmt == "attachment"),
+            media=(fmt == "media"),
+            fallback_group=fallback,
+            target_id=target_id,
+            target_umo=target_umo,
+            source_link=link,
+        )
+        if group_id:
+            # 群内保留「正在解析」提示（自动解析可能在展开短链前已发过，同一事件不重复）
+            await self._maybe_opening(event)
+            proxy._bktools_opening_sent = True
+        elif fmt in ("attachment", "media"):
+            proxy._bktools_opening_sent = True
+        else:
+            proxy._bktools_opening_sent = bool(
+                getattr(event, "_bktools_opening_sent", False)
+            )
+
+        error: Optional[Exception] = None
+        try:
+            await self._reply_short_video_core(proxy, link)
+            if fmt == "attachment":
+                await proxy.flush_attachment()
+            elif fmt == "media":
+                await proxy.flush_media()
+        except Exception as ex:
+            error = ex
+            logger.warning("小红书私聊投递流程异常: %s", ex)
+
+        if not group_id:
+            if error is not None:
+                raise error
+            return
+        if proxy.fell_back_to_group:
+            return
+        if proxy.sent_ok > 0:
+            await self._send_group_notice(
+                event, self._format_xhs_group_notice(notice, event)
+            )
+        elif proxy.had_failure or error is not None:
+            await self._send_group_notice(event, _XHS_PRIVATE_FAIL_NOTICE)
+
+    async def _reply_short_video_core(self, event: AstrMessageEvent, link: str) -> None:
         parse_token = self._new_parse_token()
         await self._maybe_opening(event)
         if self._is_parse_cancelled(parse_token):
@@ -8043,7 +9005,10 @@ class BKToolsPlugin(Star):
         img_threshold = _to_int(batch_cfg.get("image_count_threshold"), 20)
         live_threshold = _to_int(batch_cfg.get("live_photo_count_threshold"), 10)
 
-        if direct_json_enabled:
+        # 小红书私聊投递开启时跳过批量 JSON/文件分支：走普通结果链后由私聊代理
+        # 统一缓冲成详情附件（或私聊逐条发送），避免把完整 JSON 直接发到私聊。
+        xhs_private_proxy = bool(getattr(event, "_bktools_xhs_private_proxy", False))
+        if direct_json_enabled and not xhs_private_proxy:
             live_count = len(live_vs)
             if img_total_count > img_threshold or live_count > live_threshold:
                 # 官方机器人：改为单卡片输出，不再把完整响应当消息发出去。
@@ -8274,6 +9239,9 @@ class BKToolsPlugin(Star):
             ]
 
         pack = bool(msg_cfg.get("pack_forward", True))
+        if getattr(event, "_bktools_xhs_private_media_proxy", False):
+            # 媒体模式要拿到拆开的 Plain/Image/Video 组件，不能折叠成转发节点
+            pack = False
         name, uid = self._bot_identity(event)
 
         if self._is_parse_cancelled(parse_token):
