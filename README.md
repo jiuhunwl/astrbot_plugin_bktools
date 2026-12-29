@@ -772,11 +772,11 @@ qqofficial 适配器造成的：它把 `At` 组件拼成这个标签写进正文
    它管住解析提示、多文本节点、封面和媒体本体；图集本身默认就是「一条作品
    一张卡片」（`official_gallery_single_card`，版式见 `official_gallery_grid*`），
    把该开关关掉才会按 `batch_output.official_gallery_cards` 补发续页。
-   小红书链接容易被群聊风控拦截时，开启 `xhs_private_delivery`：群内只提示
-   「已私聊发送」，解析结果私聊发给发送者。`xhs_private_format=media`（默认）
-   先发文案文本，图片逐张发原图，视频由服务器下载后以文件附件发送，文案里不带
-   原始链接；`attachment` 仍可把详情写成 `.txt` 附件，`detail` 按现有版式逐条
-   私聊发送；私聊解析同样生效。
+   小红书链接容易被群聊风控拦截时，`xhs_private_delivery` 默认开启：群内只提示
+   「已私聊发送」，解析结果私聊发给发送者。`xhs_private_format=media`（默认）先发
+   文案文本（不含原始链接和媒体直链），图片逐张发原图，视频由服务器下载后以文件
+   附件发送；`attachment` 仍可把详情写成 `.txt` 附件，`detail` 按现有版式逐条
+   私聊发送；`xhs_private_fallback_group` 默认关闭，私聊失败不会把内容发回群里。
 5. `short_video`：总解析接口（兜底）；自定义字段路径通过“显示高级字段映射”展开。
 5.1 `parse_endpoints`：平台专属解析接口列表（可选）。每条选择平台、填地址与优先级；支持唯一接管、失败降级、独立请求头和字段映射覆盖。
 5.2 `xhs_parse`：旧版小红书专属接口（折叠分组，默认关闭）。未显式配置小红书平台接口时仍生效，字段留空沿用 `short_video`。

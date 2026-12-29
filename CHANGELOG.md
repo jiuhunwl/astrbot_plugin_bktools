@@ -4,6 +4,22 @@
 
 格式参考 Keep a Changelog，并遵循语义化版本管理思路。
 
+## [v1.7.52] - 2026-12-29
+
+### Fixed
+
+- **小红书私聊投递未生效**：`xhs_private_delivery` 默认改为开启（原默认 false，
+  线上未手动打开时仍走群内卡片）；`xhs_private_fallback_group` 默认改为关闭，
+  私聊失败不再把作品内容/链接回退发到群里，只发群内失败提示。
+- 媒体模式文案额外剔除「视频直链 / 实况链接 / 原声链接 / 头像」等 URL 行，
+  只保留标题、作者、正文、标签等纯文案。
+- 视频下载后优先 OneBot `upload_private_file`；OneBot 不可用（QQ 官方机器人）
+  时改用 `File` 组件经主动消息通道把服务器上的视频作为文件附件发送，仍失败
+  才退化为 `Video` 组件。
+- 私聊目标解析增加日志（platform / sender / target / 来源 user_openid 或
+  sender_id / umo），便于排查 QQ 官方群成员私聊投递失败原因。
+- `tests/test_xhs_private_delivery.py` 增至 10 项。
+
 ## [v1.7.51] - 2026-12-29
 
 ### Changed

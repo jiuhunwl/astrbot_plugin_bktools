@@ -251,7 +251,7 @@ except ImportError:
     )
 
 
-PLUGIN_VERSION = "1.7.51"
+PLUGIN_VERSION = "1.7.52"
 
 
 def _cfg(root: Any, *keys: str, default: Any = None) -> Any:
@@ -7850,7 +7850,7 @@ class BKToolsPlugin(Star):
             fmt = "media"
         raw_notice = msg_cfg.get("xhs_private_group_notice", None)
         notice = _XHS_PRIVATE_DEFAULT_NOTICE if raw_notice is None else str(raw_notice)
-        fallback = bool(msg_cfg.get("xhs_private_fallback_group", True))
+        fallback = bool(msg_cfg.get("xhs_private_fallback_group", False))
         return enabled, fmt, notice, fallback
 
     def _format_xhs_group_notice(self, notice: str, event: AstrMessageEvent) -> str:
@@ -7880,6 +7880,7 @@ class BKToolsPlugin(Star):
         if not platform_id:
             raise ValueError("无法确定平台实例 ID（platform_meta.id 为空）")
         target = sender
+        target_src = "sender_id"
         message_obj = getattr(event, "message_obj", None)
         raw = getattr(message_obj, "raw_message", None)
         author = getattr(raw, "author", None) if raw is not None else None
@@ -7892,6 +7893,7 @@ class BKToolsPlugin(Star):
                 val = None
             if isinstance(val, str) and val.strip():
                 target = val.strip()
+                target_src = "user_openid"
                 break
         try:
             mtype = event.get_message_type()
@@ -7900,8 +7902,14 @@ class BKToolsPlugin(Star):
             mtype_val = ""
         umo = str(getattr(event, "unified_msg_origin", "") or "")
         if mtype_val == "FriendMessage" and umo:
-            return target, umo
-        return target, f"{platform_id}:FriendMessage:{target}"
+            target_umo = umo
+        else:
+            target_umo = f"{platform_id}:FriendMessage:{target}"
+        logger.info(
+            "小红书私聊目标解析：platform=%s，sender=%s，target=%s（来源=%s），umo=%s",
+            platform_id, sender, target, target_src, target_umo,
+        )
+        return target, target_umo
 
     async def _send_private_via_onebot(
         self, event: AstrMessageEvent, result: Any, target_id: str
@@ -8158,12 +8166,19 @@ class BKToolsPlugin(Star):
                 return False
 
         # 1) 文案：标题/作者/正文合并成一条文本先发；媒体已直接送达，
-        #    去掉「原始链接」行，避免私聊里也会触发的链接风控。
+        #    去掉原始链接与媒体直链/头像等 URL 行，避免群里/私聊里的链接风控。
         if text_parts:
             joined = "\n".join(text_parts)
+            drop_prefixes = (
+                "原始链接：", "原始链接:",
+                "视频直链：", "视频直链:",
+                "实况链接",
+                "原声链接：", "原声链接:",
+                "头像：", "头像:",
+            )
             joined = "\n".join(
                 ln for ln in joined.splitlines()
-                if not ln.strip().startswith(("原始链接：", "原始链接:"))
+                if not ln.strip().startswith(drop_prefixes)
             ).strip()
             if joined:
                 await _deliver(original.plain_result(joined), "文案")
@@ -8191,6 +8206,25 @@ class BKToolsPlugin(Star):
                         )
                         if sent:
                             delivered += 1
+                        else:
+                            # OneBot 不可用（QQ 官方机器人等）：用 File 组件经
+                            # 主动消息通道把服务器上的视频作为文件附件上传。
+                            try:
+                                fresult = original.chain_result(
+                                    [File(name=fname, file=tmp)]
+                                )
+                                await self._send_private_result(
+                                    original, fresult,
+                                    target_id=proxy.target_id,
+                                    target_umo=proxy.target_umo,
+                                    source_link=link,
+                                )
+                                delivered += 1
+                                sent = True
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as ex:
+                                logger.warning("小红书视频文件附件私聊发送失败: %s", ex)
                 except asyncio.CancelledError:
                     raise
                 except Exception as ex:

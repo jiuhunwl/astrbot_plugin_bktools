@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import base64
+import os
 import pathlib
 import sys
 import unittest
@@ -373,7 +374,51 @@ class XhsPrivateDeliveryTests(unittest.IsolatedAsyncioTestCase):
         kind, text = event.context.calls[0][1]
         self.assertEqual(kind, "plain")
         self.assertIn("测试小红书笔记标题", text)
+        self.assertNotIn("视频直链", text)
         # 群内只有提示
+        self.assertEqual(len(event.sent), 1)
+        self.assertIn("私聊发送", event.sent[0][1])
+
+    async def test_media_mode_official_platform_uploads_video_as_file_component(self):
+        import tempfile
+
+        class _NoActionBot:
+            pass
+
+        event = _Event(group_id="123456", sender_id="20001", bot=_NoActionBot())
+        plugin = _make_plugin(event, xhs_private_format="media")
+        payload = _payload()
+        payload["data"]["images"] = []
+        payload["data"]["cover"] = ""
+        payload["data"]["video"] = "https://cdn.example.com/v.mp4"
+        cfg = _sv_cfg()
+        cfg["path_video_url"] = "video"
+        plugin._fetch_short_video = AsyncMock(
+            return_value=(payload, payload["data"], cfg)
+        )
+
+        fd, tmp = tempfile.mkstemp(suffix=".mp4")
+        with open(fd, "wb") as fh:
+            fh.write(b"FAKEVIDEO2")
+        try:
+            with unittest.mock.patch.object(
+                bk, "_download_video", AsyncMock(return_value=tmp)
+            ):
+                await plugin._reply_short_video(event, XHS_LINK)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+
+        # bot 无 call_action（QQ 官方适配器）：走 context 发 File 组件
+        self.assertTrue(event.context.calls)
+        file_comps = []
+        for _, result in event.context.calls[1:]:
+            comp = result[1][0]
+            if getattr(comp, "kwargs", {}).get("name"):
+                file_comps.append(comp)
+        self.assertEqual(len(file_comps), 1)
+        self.assertTrue(str(file_comps[0].kwargs["name"]).endswith(".mp4"))
+        self.assertEqual(file_comps[0].kwargs["file"], tmp)
         self.assertEqual(len(event.sent), 1)
         self.assertIn("私聊发送", event.sent[0][1])
 

@@ -545,7 +545,7 @@
       "xhs_private_delivery": {
         "description": "小红书解析结果私聊发送",
         "type": "bool",
-        "default": false,
+        "default": true,
         "hint": "开启后，小红书笔记在群内解析时不再把结果/链接发到群里，而是私聊发给发送者，群内只提示“已私聊发送”；私聊解析时同样按下面配置的格式发送。适合规避群聊里 xiaohongshu.com / xhslink.com 链接被 QQ 风控拦截。仅对小红书链接生效。"
       },
       "xhs_private_format": {
@@ -574,7 +574,7 @@
       "xhs_private_fallback_group": {
         "description": "私聊发送失败时回退到群内发送",
         "type": "bool",
-        "default": true,
+        "default": false,
         "condition": {
           "xhs_private_delivery": true
         },
