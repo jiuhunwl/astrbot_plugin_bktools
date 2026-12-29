@@ -4,6 +4,17 @@
 
 格式参考 Keep a Changelog，并遵循语义化版本管理思路。
 
+## [v1.7.54] - 2026-12-29
+
+### Fixed
+
+- **小红书图片带 Referer 仍 403**：`sns-note-*.xhscdn.com/notes_pre_post/...`
+  源站对服务器 IP 返回 403（响应头 `x-ccdn-forbid-code: 001100`），加 Referer
+  无效。实测同路径换到 `sns-img-hw.xhscdn.com` 或 `ci.xiaohongshu.com` 返回
+  200，新增 `_xhs_image_url_candidates` 生成备选地址，`_download_image_file`
+  按「原地址 → sns-img-hw → ci.xiaohongshu」顺序重试。
+- 测试增至 13 项。
+
 ## [v1.7.53] - 2026-12-29
 
 ### Fixed

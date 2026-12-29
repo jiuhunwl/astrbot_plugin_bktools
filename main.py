@@ -251,7 +251,7 @@ except ImportError:
     )
 
 
-PLUGIN_VERSION = "1.7.53"
+PLUGIN_VERSION = "1.7.54"
 
 
 def _cfg(root: Any, *keys: str, default: Any = None) -> Any:
@@ -3295,13 +3295,34 @@ _IMAGE_EXT_BY_CT = {
 }
 
 
+def _xhs_image_url_candidates(url: str) -> List[str]:
+    """为 xhscdn 图片生成备用抓取地址。
+
+    xhscdn 的 ``sns-note-*.xhscdn.com/notes_pre_post/...`` 源站在部分网络
+    直接返回 403（x-ccdn-forbid-code），同路径换到 ``sns-img-hw.xhscdn.com``
+    或 ``ci.xiaohongshu.com`` 可正常取到（实测 200）。
+    """
+    out: List[str] = [url]
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except Exception:
+        return out
+    if host.endswith("xhscdn.com") and host != "sns-img-hw.xhscdn.com":
+        for alt in ("sns-img-hw.xhscdn.com", "ci.xiaohongshu.com"):
+            swapped = urlsplit(url)._replace(netloc=alt).geturl()
+            if swapped not in out:
+                out.append(swapped)
+    return out
+
+
 async def _download_image_file(
     url: str, timeout_sec: int = 20, max_size_mb: int = 20
 ) -> Optional[str]:
     """下载远程图片到临时文件并返回路径；失败返回 None。
 
-    依次尝试带 Referer/浏览器 UA 的头和仅浏览器 UA 的头，避免 xhscdn 这类
-    带防盗链的 CDN 在无 Referer 时返回 403。
+    每个候选地址依次尝试带 Referer/浏览器 UA 的头和仅浏览器 UA 的头；
+    对 xhscdn 域名还会换 ``sns-img-hw.xhscdn.com`` / ``ci.xiaohongshu.com``
+    重试，绕开 ``notes_pre_post`` 源站对服务器 IP 的 403。
     """
     u = str(url or "").strip()
     if not u.startswith(("http://", "https://")):
@@ -3313,71 +3334,85 @@ async def _download_image_file(
         return None
     max_bytes = max(1, max_size_mb) * 1024 * 1024
     last_status = 0
-    for headers in _XHS_IMAGE_HEADERS:
-        tmp = ""
+    candidates: List[str] = []
+    for cand in _xhs_image_url_candidates(safe_url):
+        if cand == safe_url:
+            candidates.append(cand)
+            continue
         try:
-            async with aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=timeout_sec),
-                trace_configs=[_public_url_trace_config()],
-            ) as session:
-                async with session.get(
-                    safe_url, headers=headers, max_redirects=5
-                ) as resp:
-                    last_status = resp.status
-                    if resp.status != 200:
-                        continue
-                    ct = (
-                        str(resp.headers.get("Content-Type") or "")
-                        .split(";")[0]
-                        .strip()
-                        .lower()
-                    )
-                    if ct and not ct.startswith("image/"):
-                        logger.debug("图片下载返回非图片类型 %s: %s", ct, u)
-                        continue
-                    cl = resp.headers.get("Content-Length")
-                    if cl and cl.isdigit() and int(cl) > max_bytes:
-                        logger.warning("小红书图片过大已跳过: %.2f MB", int(cl) / 1024 / 1024)
-                        return None
-                    suffix = _IMAGE_EXT_BY_CT.get(ct, ".jpg")
-                    fd, tmp = tempfile.mkstemp(suffix=suffix, prefix="bktools_img_")
-                    downloaded = 0
-                    try:
-                        with os.fdopen(fd, "wb") as fh:
-                            async for chunk in resp.content.iter_chunked(16384):
-                                downloaded += len(chunk)
-                                if downloaded > max_bytes:
-                                    raise ValueError("图片超出大小限制")
-                                fh.write(chunk)
-                    except BaseException:
-                        try:
-                            os.unlink(tmp)
-                        except OSError:
-                            pass
-                        tmp = ""
-                        raise
-                    if downloaded <= 0:
-                        try:
-                            os.unlink(tmp)
-                        except OSError:
-                            pass
-                        continue
-                    logger.debug("图片下载成功: %s（%d 字节）", u, downloaded)
-                    return tmp
-        except asyncio.CancelledError:
-            if tmp:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-            raise
+            candidates.append(await _validate_public_http_url(cand))
         except Exception as ex:
-            if tmp:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-            logger.debug("图片下载失败: %s（%s）", u, ex)
+            logger.debug("图片备用地址校验失败: %s（%s）", cand, ex)
+    for cand in candidates:
+        for headers in _XHS_IMAGE_HEADERS:
+            tmp = ""
+            try:
+                async with aiohttp.ClientSession(
+                    timeout=aiohttp.ClientTimeout(total=timeout_sec),
+                    trace_configs=[_public_url_trace_config()],
+                ) as session:
+                    async with session.get(
+                        cand, headers=headers, max_redirects=5
+                    ) as resp:
+                        last_status = resp.status
+                        if resp.status != 200:
+                            continue
+                        ct = (
+                            str(resp.headers.get("Content-Type") or "")
+                            .split(";")[0]
+                            .strip()
+                            .lower()
+                        )
+                        if ct and not ct.startswith("image/"):
+                            logger.debug("图片下载返回非图片类型 %s: %s", ct, cand)
+                            continue
+                        cl = resp.headers.get("Content-Length")
+                        if cl and cl.isdigit() and int(cl) > max_bytes:
+                            logger.warning(
+                                "小红书图片过大已跳过: %.2f MB", int(cl) / 1024 / 1024
+                            )
+                            return None
+                        suffix = _IMAGE_EXT_BY_CT.get(ct, ".jpg")
+                        fd, tmp = tempfile.mkstemp(
+                            suffix=suffix, prefix="bktools_img_"
+                        )
+                        downloaded = 0
+                        try:
+                            with os.fdopen(fd, "wb") as fh:
+                                async for chunk in resp.content.iter_chunked(16384):
+                                    downloaded += len(chunk)
+                                    if downloaded > max_bytes:
+                                        raise ValueError("图片超出大小限制")
+                                    fh.write(chunk)
+                        except BaseException:
+                            try:
+                                os.unlink(tmp)
+                            except OSError:
+                                pass
+                            tmp = ""
+                            raise
+                        if downloaded <= 0:
+                            try:
+                                os.unlink(tmp)
+                            except OSError:
+                                pass
+                            continue
+                        logger.debug("图片下载成功: %s（%d 字节）", cand, downloaded)
+                        return tmp
+            except asyncio.CancelledError:
+                if tmp:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                raise
+            except Exception as ex:
+                if tmp:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                logger.debug("图片下载失败: %s（%s）", cand, ex)
     if last_status:
         logger.warning("图片下载失败: HTTP %d（%s）", last_status, u)
     return None

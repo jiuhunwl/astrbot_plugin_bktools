@@ -364,6 +364,30 @@ class XhsPrivateDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(img_ref.startswith("http"))
             self.assertEqual(img_ref, tmp)
 
+    async def test_xhs_image_url_candidates_rewrite_forbidden_host(self):
+        """sns-note-*.xhscdn.com 源站 403 时应生成 sns-img-hw / ci.xiaohongshu 备选地址。"""
+        src = (
+            "https://sns-note-i4.xhscdn.com/notes_pre_post/abc"
+            "?imageView2/2/w/1080/format/png"
+        )
+        cands = bk._xhs_image_url_candidates(src)
+        self.assertEqual(cands[0], src)
+        self.assertIn(
+            "https://sns-img-hw.xhscdn.com/notes_pre_post/abc"
+            "?imageView2/2/w/1080/format/png",
+            cands,
+        )
+        self.assertIn(
+            "https://ci.xiaohongshu.com/notes_pre_post/abc"
+            "?imageView2/2/w/1080/format/png",
+            cands,
+        )
+        # 非 xhscdn 域名不生成备选
+        self.assertEqual(
+            bk._xhs_image_url_candidates("https://cdn.example.com/1.jpg"),
+            ["https://cdn.example.com/1.jpg"],
+        )
+
     async def test_download_image_file_uses_referer_header(self):
         """下载函数首个请求应带 Referer，避免 xhscdn 403。"""
         import aiohttp
