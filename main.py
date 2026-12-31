@@ -251,7 +251,7 @@ except ImportError:
     )
 
 
-PLUGIN_VERSION = "1.7.54"
+PLUGIN_VERSION = "1.7.55"
 
 
 def _cfg(root: Any, *keys: str, default: Any = None) -> Any:
@@ -5044,6 +5044,65 @@ _GATE_STATUS_TEXT: Dict[str, str] = {
 }
 
 
+# 命令菜单分组：名称 / 匹配别名 / (命令用法, 说明)。
+# 保持与 @filter.command 注册一一对应，新增命令时同步补一行，避免菜单漏项。
+_BK_HELP_GROUPS: Tuple[Tuple[str, Tuple[str, ...], Tuple[Tuple[str, str], ...]], ...] = (
+    ("解析", ("解析", "parse"), (
+        ("/bk解析 <链接>", "万能解析：短视频 / 音乐 / 抖音主页"),
+        ("/bk视频 <链接>", "短视频解析（别名 /bktv）"),
+        ("/bk主页 <链接>", "抖音主页作品列表"),
+        ("/bk停止解析", "停止当前会话解析任务（管理员）"),
+    )),
+    ("音乐", ("音乐", "music"), (
+        ("/bk音乐 <链接>", "音乐链接解析：QQ / 汽水 / 酷我 / 网易"),
+        ("/bk网易云 <关键词>", "网易云搜索（别名 /bk搜歌）"),
+        ("/bk点歌 <序号>", "选择最近一次网易云搜索结果"),
+    )),
+    ("活动", ("活动", "act"), (
+        ("/bk领奖 /bk领奖码", "领取已配置的活动奖励（需先完成对应任务）"),
+        ("/bk开放Key", "校验开放 API Key（管理员）"),
+        ("/bk活动", "查看 / 重载活动配置（管理员）"),
+    )),
+    ("管理", ("管理", "admin"), (
+        ("/bk状态", "当前群有效配置与任务状态（管理员）"),
+        ("/bk诊断", "检查接口、依赖与安全防护（管理员）"),
+        ("/bk适配器", "适配器识别结果与输出档位"),
+        ("/bk卡片测试 [封面URL]", "官方机器人卡片样张，前缀「图集/实况」验证多图（管理员）"),
+        ("/bk清理缓存", "清理插件临时缓存文件"),
+        ("/bk版本", "当前版本与更新仓库"),
+        ("/bk检查更新", "检查 GitHub 新版本（管理员）"),
+        ("/bk更新插件", "从官方 GitHub 仓库安全更新（管理员）"),
+    )),
+)
+
+
+def _render_help_menu(arg: str = "") -> str:
+    """按分组渲染 /bk帮助 菜单；arg 为分类名（解析/音乐/活动/管理，含英文别名）。"""
+    key = str(arg or "").strip().lower()
+    lines: List[str] = ["【BKtools 命令菜单】"]
+    selected: Optional[str] = None
+    if key:
+        for name, aliases, _ in _BK_HELP_GROUPS:
+            if key == name.lower() or key in aliases:
+                selected = name
+                break
+        if selected is None:
+            lines.append("分类不存在，可用分类：解析 / 音乐 / 活动 / 管理")
+            return "\n".join(lines)
+    for name, _, items in _BK_HELP_GROUPS:
+        if selected and name != selected:
+            continue
+        lines.append("")
+        lines.append(f"▌{name}")
+        width = max(len(cmd) for cmd, _ in items)
+        for cmd, desc in items:
+            lines.append(f" {cmd.ljust(width)}  {desc}")
+    if not selected:
+        lines.append("")
+        lines.append("发送 /bk帮助 <分类> 可只看一类；如 /bk帮助 音乐")
+    return "\n".join(lines)
+
+
 @register(
     "astrbot_plugin_bktools",
     "jiuhunwl",
@@ -8025,14 +8084,29 @@ class BKToolsPlugin(Star):
         - attachment：全部详情写成 .txt 附件；
         - detail：按原版式（文本/卡片/合并转发）直接私聊。
         """
-        msg_cfg = _cfg(self._runtime_config(), "message", default={}) or {}
-        enabled = bool(msg_cfg.get("xhs_private_delivery", False))
-        fmt = str(msg_cfg.get("xhs_private_format", "media") or "media").strip().lower()
+        # 新配置节 xhs_private 为唯一入口；旧键 message.xhs_private_* 仅作兼容读取，
+        # 避免已部署配置升级后失效。
+        root = self._runtime_config()
+        xhs_cfg = _cfg(root, "xhs_private", default=None)
+        msg_cfg = _cfg(root, "message", default={}) or {}
+        if not isinstance(xhs_cfg, dict):
+            xhs_cfg = {}
+        if "enable" in xhs_cfg:
+            enabled = bool(xhs_cfg.get("enable", False))
+        else:
+            enabled = bool(msg_cfg.get("xhs_private_delivery", False))
+        raw_fmt = xhs_cfg.get("format") or msg_cfg.get("xhs_private_format", "media")
+        fmt = str(raw_fmt or "media").strip().lower()
         if fmt not in ("media", "attachment", "detail"):
             fmt = "media"
-        raw_notice = msg_cfg.get("xhs_private_group_notice", None)
+        raw_notice = xhs_cfg.get("group_notice")
+        if raw_notice is None:
+            raw_notice = msg_cfg.get("xhs_private_group_notice", None)
         notice = _XHS_PRIVATE_DEFAULT_NOTICE if raw_notice is None else str(raw_notice)
-        fallback = bool(msg_cfg.get("xhs_private_fallback_group", False))
+        if "fallback_group" in xhs_cfg:
+            fallback = bool(xhs_cfg.get("fallback_group", False))
+        else:
+            fallback = bool(msg_cfg.get("xhs_private_fallback_group", False))
         return enabled, fmt, notice, fallback
 
     def _format_xhs_group_notice(self, notice: str, event: AstrMessageEvent) -> str:
@@ -11356,34 +11430,9 @@ class BKToolsPlugin(Star):
     @filter.command("bk帮助")
     @_event_scoped()
     async def cmd_help(self, event: AstrMessageEvent):
-        """BKtools 命令说明"""
-        await event.send(
-            event.plain_result(
-                "【BKtools】\n"
-                "· /bk解析 <链接> — 万能解析：自动识别短视频 / 音乐 / 抖音主页\n"
-                "· /bk视频 <链接> — 短视频解析\n"
-                "· /bk主页 <用户主页链接> — 抖音主页作品列表解析\n"
-                "· /bk网易云 <关键词> — 仅网易云搜索（需配置搜索接口）\n"
-                "· /bk点歌 <序号> — 选择最近一次网易云搜索结果\n"
-                "· /bk音乐 <音乐分享链接> — QQ/汽水/酷我/网易等链接解析（无搜索）\n"
-                "· /bk领奖 — 领取已配置的活动奖励（需先完成对应任务）\n"
-                "· /bk开放Key、/bk活动 — 校验开放 API Key、查看活动配置（管理员）\n"
-                "· /bk状态 — 查看当前群有效配置与任务状态（管理员）\n"
-                "· /bk诊断 — 检查接口、依赖和安全防护（管理员）\n"
-                "· /bk卡片测试 [封面URL] — 发送官方机器人 Markdown 卡片样张；"
-                "加「图集/实况」前缀可验证多图内嵌版式（管理员）\n"
-                "· /bk适配器 — 查看当前平台适配器识别结果与输出档位\n"
-                "· /bk版本 — 查看当前版本和更新仓库\n"
-                "· /bk检查更新 — 检查 GitHub 新版本（管理员）\n"
-                "· /bk更新插件 — 从官方 GitHub 仓库安全更新（管理员）\n"
-                "· /bk停止解析 — 停止当前群或私聊会话中的解析任务\n"
-                "· /bk清理缓存 — 清理插件临时音频文件\n"
-                "输出自适应：按适配器能力自动选择「播放器卡片 / 合并转发 / 纯文本 + 图片」，"
-                "详见 /bk适配器 与 message.custom_adapter_caps。\n"
-                "语音消息：可在配置中开启 send_voice_message，自动将音乐转换为语音消息发送。\n"
-                "自动短视频：可在配置中开启 trigger.auto_short_video"
-            )
-        )
+        """BKtools 命令菜单（按分类展示，可加分类名只看一类）"""
+        arg = self._cmd_arg(event, "bk帮助").strip().lower()
+        await event.send(event.plain_result(_render_help_menu(arg)))
 
     @filter.command("bk视频")
     @_event_scoped("short_video")

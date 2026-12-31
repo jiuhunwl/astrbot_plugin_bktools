@@ -542,44 +542,6 @@
         },
         "hint": "在作品文字信息末尾保留用户发送的原始链接，便于回溯。"
       },
-      "xhs_private_delivery": {
-        "description": "小红书解析结果私聊发送",
-        "type": "bool",
-        "default": true,
-        "hint": "开启后，小红书笔记在群内解析时不再把结果/链接发到群里，而是私聊发给发送者，群内只提示“已私聊发送”；私聊解析时同样按下面配置的格式发送。适合规避群聊里 xiaohongshu.com / xhslink.com 链接被 QQ 风控拦截。仅对小红书链接生效。"
-      },
-      "xhs_private_format": {
-        "description": "小红书私聊发送格式",
-        "type": "string",
-        "options": [
-          "media",
-          "attachment",
-          "detail"
-        ],
-        "default": "media",
-        "condition": {
-          "xhs_private_delivery": true
-        },
-        "hint": "media（默认）：先发文案文本（标题/作者/正文/标签），图片逐张发原图，视频由服务器下载后作为文件附件私聊发送；attachment：把详情（含媒体直链）写成 .txt 文件作为私聊附件；detail：按现有版式（文本/卡片/合并转发）直接私聊发送。"
-      },
-      "xhs_private_group_notice": {
-        "description": "群内私聊发送提示",
-        "type": "string",
-        "default": "已将小红书解析结果私聊发送，请查看私聊消息。",
-        "condition": {
-          "xhs_private_delivery": true
-        },
-        "hint": "仅群聊触发时发送到群内；支持 {user} 占位符（替换为发送者昵称）。留空则不发送提示。"
-      },
-      "xhs_private_fallback_group": {
-        "description": "私聊发送失败时回退到群内发送",
-        "type": "bool",
-        "default": false,
-        "condition": {
-          "xhs_private_delivery": true
-        },
-        "hint": "私聊通道不可用时（未添加好友、官方机器人群内拿不到用户私聊 openid 等），把解析结果发回触发解析的原会话，避免结果丢失。"
-      },
       "batch_full_response_mode": {
         "description": "批量超阈值时完整响应的发送方式",
         "type": "string",
@@ -843,6 +805,52 @@
           "step": 1
         },
         "hint": "超过限制时不下载转换，避免占用过多内存和带宽。"
+      }
+    }
+  },
+  "xhs_private": {
+    "description": "📕 小红书解析私聊投递",
+    "type": "object",
+    "hint": "独立开关：开启后小红书笔记在群内解析时不再把结果/链接发到群里，而是私聊发给发送者，群内只提示“已私聊发送”。机器人未开通私聊、或未与用户加好友时请保持关闭（关闭后小红书解析结果按普通短视频流程正常发到原会话）。",
+    "items": {
+      "enable": {
+        "description": "启用小红书解析结果私聊发送",
+        "type": "bool",
+        "default": false,
+        "hint": "默认关闭。仅对小红书链接生效；关闭时群内/私聊均按普通流程在当前会话输出解析结果。",
+        "obvious_hint": true
+      },
+      "format": {
+        "description": "私聊发送格式",
+        "type": "string",
+        "options": [
+          "media",
+          "attachment",
+          "detail"
+        ],
+        "default": "media",
+        "condition": {
+          "enable": true
+        },
+        "hint": "media：先发文案文本（标题/作者/正文/标签），图片逐张发原图，视频下载后作为文件附件私聊发送；attachment：把详情（含媒体直链）写成 .txt 文件作为私聊附件；detail：按现有版式（文本/卡片/合并转发）直接私聊发送。"
+      },
+      "group_notice": {
+        "description": "群内私聊发送提示",
+        "type": "string",
+        "default": "已将小红书解析结果私聊发送，请查看私聊消息。",
+        "condition": {
+          "enable": true
+        },
+        "hint": "仅群聊触发时发送到群内；支持 {user} 占位符（替换为发送者昵称）。留空则不发送提示。"
+      },
+      "fallback_group": {
+        "description": "私聊发送失败时回退到群内发送",
+        "type": "bool",
+        "default": false,
+        "condition": {
+          "enable": true
+        },
+        "hint": "私聊通道不可用时（未添加好友、官方机器人群内拿不到用户私聊 openid 等），把解析结果发回触发解析的原会话，避免结果丢失。"
       }
     }
   },
